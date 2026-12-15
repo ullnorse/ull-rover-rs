@@ -34,6 +34,14 @@ mod own {
         Some(password) => password,
         None => DEFAULT_PASSWORD,
     };
+    /// 1 to 11. Which one is free depends on the place.
+    const CHANNEL: u8 = match option_env!("ROVER_AP_CHANNEL") {
+        Some(channel) => match u8::from_str_radix(channel, 10) {
+            Ok(channel @ 1..=11) => channel,
+            _ => panic!("ROVER_AP_CHANNEL must be 1 to 11"),
+        },
+        None => 1,
+    };
     const _: () = {
         assert!(
             !NAME.is_empty() && NAME.len() <= 32,
@@ -47,10 +55,11 @@ mod own {
 
     /// No gateway: the phone should keep using mobile data for everything
     /// but the rover, and without a DNS server that answers every name it has
-    /// no captive portal to show. Not yet tried with a phone.
+    /// no captive portal to show.
     const NETWORK: AccessPointNetwork = AccessPointNetwork {
         ip: Ipv4Address::new(192, 168, 4, 1),
         gateway: Gateway::None,
+        channel: CHANNEL,
     };
 
     pub fn start(spawner: Spawner, wifi: Wifi, _: Flash) -> Result<Stack<'static>, StartError> {
@@ -60,7 +69,7 @@ mod own {
             Some(_) => "set by ROVER_AP_PASSWORD",
             None => DEFAULT_PASSWORD,
         };
-        log::info!("join the Wi-Fi network \"{NAME}\", password: {password}");
+        log::info!("join the Wi-Fi network \"{NAME}\", password: {password}, channel {CHANNEL}");
         Ok(stack)
     }
 
