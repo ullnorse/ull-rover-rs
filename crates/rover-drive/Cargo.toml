@@ -1,0 +1,11 @@
+[package]
+name = "rover-drive"
+description = "Differential drive math for ull-rover: no hardware, tested on the host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
