@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "firmware"]
+members = ["crates/*", "firmware", "tools/rover-mock"]
+# What builds for the ESP32; the tools need std.
+default-members = ["crates/rover-drive", "crates/rover-link", "firmware"]
 
 [workspace.package]
 version = "0.1.0"
