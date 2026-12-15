@@ -110,6 +110,7 @@ cargo +stable run --release -p rover-mock --target x86_64-unknown-linux-gnu
 ```
 
 Add `-- --kbps 3000 --delay 40` for a slow link: the page then skips frames.
+`-- --signal -54` adds a signal strength, which the page otherwise leaves out.
 `-- --help` lists the options.
 
 ## Test

@@ -20,11 +20,14 @@ Usage: rover-mock [options]
   --listen <address>   address and port [0.0.0.0:8850]
   --fps <n>            captured frames per second, 1 to 60 [25]
   --kbps <n>           limit the video link to n kbit/s
-  --delay <ms>         delay every byte by this much, each way [0]";
+  --delay <ms>         delay every byte by this much, each way [0]
+  --signal <dBm>       report a signal around this, -100 to -10; the rover
+                       reports one only on a home network [none]";
 
 struct Options {
     listen: String,
     fps: u16,
+    signal: Option<i8>,
     link: LinkConfig,
 }
 
@@ -32,6 +35,7 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
         listen: "0.0.0.0:8850".into(),
         fps: 25,
+        signal: None,
         link: LinkConfig {
             bytes_per_second: None,
             delay: Duration::ZERO,
@@ -57,6 +61,10 @@ fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 kbps => options.link.bytes_per_second = Some(f64::from(kbps) * 125.0),
             },
             "--delay" => options.link.delay = Duration::from_millis(number()?.into()),
+            "--signal" => match value.parse() {
+                Ok(dbm @ -100..=-10) => options.signal = Some(dbm),
+                _ => return Err("--signal goes from -100 to -10".into()),
+            },
             _ => return Err(format!("unknown option {name}")),
         }
     }
@@ -84,7 +92,7 @@ fn main() -> ExitCode {
     };
     println!("http://{}", options.listen);
 
-    let camera = Arc::new(Camera::start(options.fps));
+    let camera = Arc::new(Camera::start(options.fps, options.signal));
     for stream in listener.incoming().flatten() {
         let camera = Arc::clone(&camera);
         std::thread::spawn(move || {

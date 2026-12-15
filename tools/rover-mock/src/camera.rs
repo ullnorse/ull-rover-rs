@@ -25,6 +25,8 @@ struct State {
 
 struct Shared {
     boot: Instant,
+    /// The middle of the reported signal in dBm, if one is reported.
+    signal: Option<i8>,
     state: Mutex<State>,
     /// A frame was captured or a viewer came.
     changed: Condvar,
@@ -33,9 +35,10 @@ struct Shared {
 pub struct Camera(Arc<Shared>);
 
 impl Camera {
-    pub fn start(fps: u16) -> Self {
+    pub fn start(fps: u16, signal: Option<i8>) -> Self {
         let shared = Arc::new(Shared {
             boot: Instant::now(),
+            signal,
             state: Mutex::default(),
             changed: Condvar::new(),
         });
@@ -66,11 +69,11 @@ impl Viewer<'_> {
 
     pub fn status(&self) -> Status {
         let state = self.0.state();
-        // A slow walk between -46 and -62 dBm.
+        // A slow walk, 8 dB up and down.
         let walk = (self.0.boot.elapsed().as_secs_f32() / 7.0).sin() * 8.0;
         Status {
             capture_fps_x10: state.fps_x10,
-            rssi: Some(-54 + walk as i8),
+            rssi: self.0.signal.map(|middle| middle + walk as i8),
             settings: state.settings,
         }
     }

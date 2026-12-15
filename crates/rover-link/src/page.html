@@ -111,10 +111,14 @@ main {
 
 .readouts {
   display: grid;
-  grid-template-columns: minmax(0, 62fr) minmax(0, 66fr) minmax(0, 120fr) minmax(0, 78fr);
+  grid-template-columns: minmax(0, 5fr) minmax(0, 5fr) minmax(0, 6fr);
   column-gap: 8px;
 }
+.readouts.signal {
+  grid-template-columns: minmax(0, 62fr) minmax(0, 66fr) minmax(0, 120fr) minmax(0, 78fr);
+}
 .readouts div { display: flex; flex-direction: column-reverse; white-space: nowrap; }
+.readouts:not(.signal) div:last-child { display: none; }
 .readouts dt { color: var(--dim); font-size: 13px; }
 .readouts dd {
   font: 700 22px/1.2 var(--digits);
@@ -122,7 +126,7 @@ main {
 }
 .readouts small { font: 500 13px/1 system-ui, sans-serif; color: var(--dim); margin-left: 2px; }
 @media (min-aspect-ratio: 1/1) {
-  .readouts { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); row-gap: 6px; }
+  .readouts, .readouts.signal { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); row-gap: 6px; }
 }
 @media (min-aspect-ratio: 1/1) and (min-height: 481px) {
   .readouts { row-gap: 20px; }
@@ -214,7 +218,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
     <div class="state" id="state" role="status"><b id="title">Connecting</b><span id="detail"></span></div>
   </div>
   <section class="console" aria-label="Camera">
-    <dl class="readouts">
+    <dl class="readouts" id="readouts">
       <div><dt>fps</dt><dd><span id="fps">–</span><small id="capture"></small></dd></div>
       <div><dt>latency</dt><dd><span id="latency">–</span><small>ms</small></dd></div>
       <div><dt>picture</dt><dd id="resolution">–</dd></div>
@@ -433,7 +437,8 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', sizeStrip)
 
 const text = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value; };
 
-// 0 is unknown for both.
+// 0 is unknown for both. A rover that runs its own network never knows the
+// signal; that readout appears with the first value and then keeps its place.
 let captureFps = 0, rssi = 0;
 
 function readouts() {
@@ -512,6 +517,7 @@ function set(field, value) {
 
 function applyStatus(dv) {
   rssi = dv.getInt8(1);
+  if (rssi) $('readouts').classList.add('signal');
   captureFps = dv.getUint16(2, true) / 10;
   const toggles = dv.getUint8(6);
   const settled = field => !(performance.now() - touched[field] < 1500);
