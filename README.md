@@ -48,7 +48,7 @@ Lift the wheels off the table: the motors start five seconds after boot.
 
 ```bash
 source ~/export-esp.sh
-cargo run --release
+cargo run --release --bin wheel-test
 ```
 
 It runs the left side forward and backward, then the right side, then the whole
