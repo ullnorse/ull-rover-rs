@@ -159,7 +159,8 @@ impl Setting {
 pub struct FrameInfo {
     /// Counts captured frames, so the page sees a gap for each one skipped.
     pub seq: u32,
-    /// Device clock when the sensor started this frame, in microseconds.
+    /// Device clock when the server saw the start of this frame, in
+    /// microseconds. Exposure and the sensor's own delay come before it.
     pub captured_us: u64,
 }
 

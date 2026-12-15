@@ -2153,6 +2153,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e87a2ed6b42ec5e28cc3b94c09982969e9227600b2e3dcbc1db927a84c06bd69"
 
 [[package]]
+name = "ull-esp-board-esp32-cam"
+version = "0.1.0"
+dependencies = [
+ "allocator-api2",
+ "embassy-executor",
+ "embassy-net",
+ "embassy-time",
+ "esp-alloc",
+ "esp-hal",
+ "static_cell",
+ "thiserror",
+ "ull-esp-platform",
+ "ull-ov2640",
+ "ull-ov3660",
+]
+
+[[package]]
 name = "ull-esp-core"
 version = "0.1.0"
 dependencies = [
@@ -2192,16 +2209,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "ull-ov2640"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal-async",
+]
+
+[[package]]
+name = "ull-ov3660"
+version = "0.1.0"
+dependencies = [
+ "embedded-hal-async",
+]
+
+[[package]]
 name = "ull-rover"
 version = "0.1.0"
 dependencies = [
  "embassy-executor",
+ "embassy-futures",
+ "embassy-net",
+ "embassy-sync 0.8.0",
  "embassy-time",
+ "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-rtos",
+ "heapless 0.8.0",
  "log",
  "rover-drive",
+ "rover-link",
+ "static_cell",
+ "thiserror",
+ "ull-esp-board-esp32-cam",
  "ull-esp-platform",
  "ull-l298n",
 ]
