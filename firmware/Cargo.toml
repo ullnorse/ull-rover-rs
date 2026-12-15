@@ -24,6 +24,6 @@ esp-hal = { version = "1.3.0", features = ["esp32", "unstable"] }
 esp-rtos = { version = "0.5.0", features = ["embassy", "esp32"] }
 log = "0.4"
 rover-drive = { path = "../crates/rover-drive" }
-ull-esp-platform = { version = "0.1.0", features = ["esp32"] }
-# Until it is on crates.io.
-ull-l298n = { git = "https://github.com/ullnorse/ull-drivers-rs", rev = "44b011f9fc7c2ea24b72054b1b4fb28fe7890264" }
+# Sibling checkouts, so a driver change needs no push or release.
+ull-esp-platform = { path = "../../ull-esp-rs/crates/ull-esp-platform", features = ["esp32"] }
+ull-l298n = { path = "../../ull-drivers-rs/ull-l298n" }

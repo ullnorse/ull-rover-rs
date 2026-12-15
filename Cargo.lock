@@ -2114,8 +2114,6 @@ checksum = "e87a2ed6b42ec5e28cc3b94c09982969e9227600b2e3dcbc1db927a84c06bd69"
 [[package]]
 name = "ull-esp-core"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f22121138728724295d858424994c564ecdafa4027858a18ab1d8fcae752d53"
 dependencies = [
  "ed25519-dalek",
 ]
@@ -2123,8 +2121,6 @@ dependencies = [
 [[package]]
 name = "ull-esp-platform"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8e8db4e5cb1774f7f15932ff34eb3ec1cd5d075c93ebf95222da3c5c617b74d"
 dependencies = [
  "embassy-executor",
  "embassy-futures",
@@ -2150,7 +2146,6 @@ dependencies = [
 [[package]]
 name = "ull-l298n"
 version = "0.1.0"
-source = "git+https://github.com/ullnorse/ull-drivers-rs?rev=44b011f9fc7c2ea24b72054b1b4fb28fe7890264#44b011f9fc7c2ea24b72054b1b4fb28fe7890264"
 dependencies = [
  "embedded-hal 1.0.0",
 ]

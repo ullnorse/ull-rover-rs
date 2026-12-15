@@ -22,6 +22,16 @@ No drivers live here. Device drivers come from
 `ull-l298n`), the ESP32 runtime from
 [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs).
 
+Both are path dependencies: check them out next to this repository, on their
+`camera` branches.
+
+```bash
+git clone https://github.com/ullnorse/ull-rover-rs
+git clone -b camera https://github.com/ullnorse/ull-drivers-rs
+git clone -b camera https://github.com/ullnorse/ull-esp-rs
+cd ull-rover-rs
+```
+
 ## Run the wheel test
 
 You need the Xtensa Rust toolchain
