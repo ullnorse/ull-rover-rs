@@ -7,18 +7,20 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 
 | Part | State |
 |---|---|
-| Motor driver and wheel test | builds, not yet run on the car |
-| Camera | works on the ESP32-CAM in [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs), to be integrated here |
+| Motors and wheel test | builds, not yet run on the car |
+| Camera | my own Rust driver streams from this ESP32-CAM; its code is not public yet and not integrated here |
 | Driving over Wi-Fi | planned |
 
 ## Layout
 
 - `crates/rover-drive`: steering math, no hardware, tested on the host
-- `firmware`: the ESP32 firmware, with the L298N driver in `src/motors.rs`
+- `firmware`: the ESP32 firmware; `src/motors.rs` maps the motors to pins and PWM
 - [`docs/hardware.md`](docs/hardware.md): pin map, its sources and constraints
 
-The runtime comes from
-[`ull-esp-platform`](https://crates.io/crates/ull-esp-platform).
+No drivers live here. Device drivers come from
+[`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs) (the motors use
+`ull-l298n`), the ESP32 runtime from
+[`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs).
 
 ## Run the wheel test
 

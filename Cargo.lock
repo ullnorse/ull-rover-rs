@@ -2148,6 +2148,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ull-l298n"
+version = "0.1.0"
+source = "git+https://github.com/ullnorse/ull-drivers-rs?rev=44b011f9fc7c2ea24b72054b1b4fb28fe7890264#44b011f9fc7c2ea24b72054b1b4fb28fe7890264"
+dependencies = [
+ "embedded-hal 1.0.0",
+]
+
+[[package]]
 name = "ull-rover"
 version = "0.1.0"
 dependencies = [
@@ -2159,6 +2167,7 @@ dependencies = [
  "log",
  "rover-drive",
  "ull-esp-platform",
+ "ull-l298n",
 ]
 
 [[package]]

@@ -25,3 +25,5 @@ esp-rtos = { version = "0.5.0", features = ["embassy", "esp32"] }
 log = "0.4"
 rover-drive = { path = "../crates/rover-drive" }
 ull-esp-platform = { version = "0.1.0", features = ["esp32"] }
+# Until it is on crates.io.
+ull-l298n = { git = "https://github.com/ullnorse/ull-drivers-rs", rev = "44b011f9fc7c2ea24b72054b1b4fb28fe7890264" }

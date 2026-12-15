@@ -51,32 +51,6 @@ impl Drive {
     }
 }
 
-/// Duty of the two inputs of an H-bridge channel, `0..=FULL`. At most one is
-/// above zero.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct Duty {
-    pub forward: u16,
-    pub reverse: u16,
-}
-
-impl Duty {
-    #[must_use]
-    pub fn from_speed(speed: i16) -> Self {
-        let duty = speed.unsigned_abs().min(FULL.unsigned_abs());
-        if speed >= 0 {
-            Self {
-                forward: duty,
-                reverse: 0,
-            }
-        } else {
-            Self {
-                forward: 0,
-                reverse: duty,
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,37 +74,5 @@ mod tests {
     fn out_of_range_is_clamped() {
         assert_eq!(Drive::new(i16::MAX, i16::MIN), Drive::new(FULL, -FULL));
         assert_eq!(Drive::mix(i16::MIN, 0), Drive::new(-FULL, -FULL));
-        assert_eq!(
-            Duty::from_speed(i16::MIN),
-            Duty {
-                forward: 0,
-                reverse: 1000
-            }
-        );
-    }
-
-    #[test]
-    fn only_one_input_is_driven() {
-        assert_eq!(
-            Duty::from_speed(250),
-            Duty {
-                forward: 250,
-                reverse: 0
-            }
-        );
-        assert_eq!(
-            Duty::from_speed(-250),
-            Duty {
-                forward: 0,
-                reverse: 250
-            }
-        );
-        assert_eq!(
-            Duty::from_speed(0),
-            Duty {
-                forward: 0,
-                reverse: 0
-            }
-        );
     }
 }

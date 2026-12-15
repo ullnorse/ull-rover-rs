@@ -9,7 +9,7 @@ use embassy_time::Timer;
 use rover_drive::Drive;
 use ull_esp_platform::runtime;
 
-use crate::motors::{MotorError, Motors};
+use crate::motors::Motors;
 
 mod motors;
 
@@ -23,7 +23,7 @@ async fn main(spawner: Spawner) {
     runtime::run_app(spawner, run).await;
 }
 
-async fn run(_spawner: Spawner) -> Result<(), MotorError> {
+async fn run(_spawner: Spawner) -> Result<(), &'static str> {
     let peripherals = esp_hal::init(runtime::max_clock_config());
     runtime::init_default_heap();
     runtime::start(peripherals.TIMG0);
@@ -33,7 +33,8 @@ async fn run(_spawner: Spawner) -> Result<(), MotorError> {
         peripherals.GPIO13,
         peripherals.GPIO15,
         peripherals.GPIO14,
-    )?;
+    )
+    .map_err(|_| "motor PWM frequency")?;
 
     log::info!("wheel test in 5 s, lift the wheels");
     Timer::after_secs(5).await;
