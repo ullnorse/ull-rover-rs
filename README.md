@@ -9,8 +9,8 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 |---|---|
 | Motors and wheel test | builds, not yet run on the car |
 | Camera driver | streams from this ESP32-CAM in the [`ull-esp-rs` example](https://github.com/ullnorse/ull-esp-rs/tree/camera/examples/esp32-cam-stream) |
-| Camera firmware | builds, not yet run on the car |
-| Video page and protocol | run on a PC against the mock rover |
+| Camera firmware | captures 28 fps at SVGA on the ESP32-CAM; its Wi-Fi speed is not measured yet |
+| Video page and protocol | run against the ESP32-CAM over a serial cable ([measurements](docs/architecture.md#measurements)) and against the mock rover |
 | Driving over Wi-Fi | planned |
 
 ## Layout
@@ -64,10 +64,10 @@ ROVER_AP_SSID=my-rover ROVER_AP_PASSWORD=at-least-8 cargo run --release
 ```
 
 The log names the network, the address and the sensor, then every five seconds
-prints a line like this (numbers invented):
+prints a line like this, here without a viewer:
 
 ```
-captured 25.0 fps, sent 24.8 fps, skipped 1, viewers 1, free 60 KiB + 1900 KiB PSRAM, stack 9000 of 52456
+captured 28.0 fps, sent 0.0 fps, skipped 0, viewers 0, free 110 KiB + 2042 KiB PSRAM, stack 3456 of 52456
 ```
 
 `sent` adds up all viewers, `skipped` counts captured frames that were not sent

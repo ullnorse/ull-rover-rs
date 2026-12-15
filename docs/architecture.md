@@ -4,8 +4,8 @@ A phone joins the rover's Wi-Fi network, opens a page from the rover and sees
 its camera. Joining a home network instead is an option for development; page
 and protocol are the same.
 
-The page, the protocol and the mock run on a PC. The firmware builds and has
-not run on the board yet.
+The firmware has run on an ESP32-CAM, with a browser connected over a serial
+cable. No phone or PC has joined its Wi-Fi network yet.
 
 ## Who owns what
 
@@ -117,6 +117,10 @@ Viewers post settings; the camera task applies them, so a slow sensor bus holds
 up nobody. All viewers share the settings. If the sensor refuses one, the task
 takes it back, and it restarts the sensor after three seconds without a frame.
 
+The OV3660's picture arrives mirrored and upside down on this board, so the task
+inverts both settings for that sensor. The page's Mirror and Flip start from an
+upright picture.
+
 ### Capture time
 
 The ESP32's camera interface raises no interrupt at the start of a frame, only
@@ -137,21 +141,47 @@ the rover.
 
 ### Memory
 
-From the linked image, without the board:
+From the linked image:
 
 | Internal RAM | Bytes |
 |---|---|
 | Code that must run from RAM | 67,140 |
-| Static data without the ring and heap | 45,776 |
+| Static data without the ring and heap | 45,760 |
 | Camera DMA ring | 32,832 |
 | Heap, two regions | 163,840 |
-| Main stack | 52,456 |
+| Main stack | 52,472 |
 
 The heap is for Wi-Fi. By `esp-radio`'s defaults that is 10 fixed receive
 buffers and up to 32 receive and 32 send buffers of about 1.6 KB each, at most
 about 118 KB, plus the driver's own state and task stacks. All of them in use
 at once would not fit; the driver then drops packets, and TCP sends them again.
-The log shows the free heap.
+With the network up and nobody joined, 110 KiB of the heap are free; under load
+it is not measured. The main stack reached 4,320 bytes with two viewers on the
+serial cable and 3,552 with the Wi-Fi network up and nobody joined.
 
 PSRAM holds the frame buffers (1.9 MB) and the sockets' buffers (35 KB for each
 connection).
+
+## Measurements
+
+2026-12-15, ESP32-CAM with OV3660, desk scene in room light, compression 12.
+The Wi-Fi speed is **not measured**: the test PC's Wi-Fi did not receive the
+rover's network. Instead a test build carried the same server's packets over the serial
+cable at 921,600 baud, about 0.64 Mbit/s of video, to one script on a PC.
+
+| Size | Captured fps | Delivered fps | JPEG | Latency median / p95 | Video rate for every frame |
+|---|---|---|---|---|---|
+| QVGA | 27 | 8.3 | 9.6 KB | 202 / 220 ms | 2.1 Mbit/s |
+| VGA | 27 | 3.1 | 26.1 KB | 421 / 445 ms | 5.7 Mbit/s |
+| SVGA | 27 | 2.3 | 35.6 KB | 530 / 548 ms | 7.8 Mbit/s |
+| XGA | 28 | 1.5 | 52.3 KB | 740 / 771 ms | 11.5 Mbit/s |
+| UXGA | 14 | 0.7 | 108 KB | 1445 / 1476 ms | 12.0 Mbit/s |
+
+The cable limits the delivered rate and the latency here. The last column is
+calculated: captured rate times JPEG size. A busier scene makes larger JPEGs.
+
+VGA by compression: 49.8 KB at 4, 29.3 at 10, 19.9 at 20, 16.2 at 30, 14.1 at 40.
+
+Also over the cable: WebKit showed SVGA for 12 minutes without a lost
+connection, with no gap over 0.62 s between frames and the same free heap
+throughout. After a board reset the page had a picture again in 5.7 s.
