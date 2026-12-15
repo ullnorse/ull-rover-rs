@@ -115,7 +115,9 @@ enum Fault {
 /// Finds the sensor and starts the capture.
 pub async fn start(parts: CameraParts, flash: Led) -> Result<(Camera, Driver), BoardError> {
     let settings = Settings::default();
-    let running = parts.start(&config(settings), FRAME_BYTES).await?;
+    let mut running = parts.start(&config(settings), FRAME_BYTES).await?;
+    // Which sensor it is was unknown until now.
+    set_flip(&mut running.sensor, settings.flip).await?;
     let (width, height) = settings.size.dimensions();
     log::info!(
         "camera: {} {width}x{height} quality {}",
@@ -218,7 +220,8 @@ impl Driver {
         self.power.set(false).await;
         Timer::after(POWER_OFF).await;
         self.power.set(true).await;
-        let config = config(self.applied);
+        let mut config = config(self.applied);
+        config.flip ^= upside_down(&self.sensor);
         let done = with_timeout(SENSOR_WAIT, self.sensor.reinit(&config)).await;
         camera.capture.start();
         match done
@@ -239,7 +242,14 @@ async fn set_mirror(sensor: &mut Sensor, on: bool) -> Result<(), BoardError> {
     Ok(())
 }
 
+/// The OV3660's picture on this board is a mirror image, upside down, until
+/// the sensor flips it. "Flip" on the page counts from the corrected picture.
+const fn upside_down(sensor: &Sensor) -> bool {
+    matches!(sensor, Sensor::Ov3660(_))
+}
+
 async fn set_flip(sensor: &mut Sensor, on: bool) -> Result<(), BoardError> {
+    let on = on ^ upside_down(sensor);
     match sensor {
         Sensor::Ov2640(sensor) => sensor.set_flip(on).await?,
         Sensor::Ov3660(sensor) => sensor.set_flip(on).await?,
