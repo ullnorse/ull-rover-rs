@@ -63,15 +63,21 @@ The default password is public. Choose your own when building:
 ROVER_AP_SSID=my-rover ROVER_AP_PASSWORD=at-least-8 cargo run --release
 ```
 
+`ROVER_AP_CHANNEL` sets the Wi-Fi channel, 1 to 11; the default is 1. Try 6 or
+11 if the video stalls where other networks use channel 1.
+
 The log names the network, the address and the sensor, then every five seconds
 prints a line like this, here without a viewer:
 
 ```
-captured 28.0 fps, sent 0.0 fps, skipped 0, viewers 0, free 110 KiB + 2042 KiB PSRAM, stack 3456 of 52456
+captured 28.0 fps, sent 0.0 fps, skipped 0, longest gap 0 ms, viewers 0, free 110 KiB, lowest 110 KiB, PSRAM 2042 KiB, stack 3456 of 52456
 ```
 
 `sent` adds up all viewers, `skipped` counts captured frames that were not sent
-to a viewer, and `stack` is the most the main stack has used, in bytes.
+to a viewer, `longest gap` is the longest time a viewer had no new picture,
+`lowest` is the least free heap seen since boot, and `stack` is the most the
+main stack has used, in bytes. A gap of 0.7 s or more gets its own line:
+[how to read it](docs/architecture.md#gaps-in-the-video).
 
 ### On the home network
 

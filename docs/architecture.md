@@ -4,8 +4,9 @@ A phone joins the rover's Wi-Fi network, opens a page from the rover and sees
 its camera. Joining a home network instead is an option for development; page
 and protocol are the same.
 
-The firmware has run on an ESP32-CAM, with a browser connected over a serial
-cable. No phone or PC has joined its Wi-Fi network yet.
+The firmware has run on an ESP32-CAM with an iPhone 13 on its Wi-Fi network.
+The video worked but stopped now and then for 1 to 3 s; see
+[Gaps in the video](#gaps-in-the-video).
 
 ## Who owns what
 
@@ -61,7 +62,9 @@ kinds they do not know.
 - Sequence numbers count captured frames, so a gap is a skipped frame.
 - `captured` is the device clock when the firmware found the frame's first
   bytes, see [Capture time](#capture-time).
-- RSSI 0 and fps 0 mean unknown.
+- RSSI 0 means unknown. Fps 0 means unknown, or that the camera has stopped.
+- The rover may send WebSocket pongs nobody asked for, to
+  [probe the connection](#lost-packets). Browsers ignore them.
 - Fields: 0 size (0 QVGA, 1 VGA, 2 SVGA, 3 XGA, 4 UXGA), 1 quality (4 to 40,
   lower is finer), 2 mirror, 3 flip, 4 flash (0 or 1). Toggle bits: 0 mirror,
   1 flip, 2 flash.
@@ -90,6 +93,7 @@ nor the time until the display lights up.
 | `server.rs` | page and video, one task per connection |
 | `listen.rs` | several sockets on port 80 |
 | `turns.rs` | which connection may use the radio next |
+| `heap.rs` | free internal heap, now and at its lowest |
 
 The camera interrupt fills one of three frame buffers in PSRAM. A video task
 takes the newest finished frame and copies it into its socket, its only copy on
@@ -110,6 +114,53 @@ Each viewer can hold a frame buffer, and the capture needs the third.
 The network stack serves its sockets in a fixed order, so a video waits up to
 300 ms before a frame while another connection is getting data out. It does not
 wait for one that made no progress for a second.
+
+### Lost packets
+
+smoltcp 0.13 repeats lost data in two cases: when the phone reports a hole
+three times, or after a timeout of at least 1 s that doubles with each repeat.
+If the radio link fails for a moment, everything on the way is lost, nothing
+follows it, and so nobody reports the hole. The video then stays away for the
+timeout, not for the length of the failure.
+
+After 100 ms in which the phone confirms nothing, and again every 100 ms, the
+server therefore sends three small segments of new data. The first ones to
+arrive make the phone report the hole. Inside a frame they are its next three
+bytes, between messages empty WebSocket pongs. 512 bytes of the send buffer are
+kept free for them.
+
+The phone's acknowledgements get lost in the same failure, and its own TCP may
+wait as long to repeat them. Once TCP has delivered all frames after a failure,
+the server waits 100 ms for the acknowledgement and then sends the next frames
+without it, until it hears the viewer again. Without a failure before, it keeps
+waiting: then the page is slow or suspended.
+
+### Gaps in the video
+
+A gap of 700 ms or more is logged when it ends, at most one per viewer in 2 s:
+
+```
+viewer 0: no new picture for 2092 ms: captured 58, sending stuck 2040 ms with 32256 bytes, unacknowledged 0 ms, viewer silent 2086 ms, lowest free heap 100 KiB
+```
+
+It ends when the page acknowledges a frame; with a long `unacknowledged` the
+phone may have shown one sooner. The times are the longest within
+the gap. The cause is the first row that fits:
+
+| Log | Cause |
+|---|---|
+| `captured` near 0 | the camera stopped |
+| `lowest free heap` of a few KiB | the radio driver had no memory to send |
+| `sending stuck` long, `viewer silent` long | the link failed both ways |
+| `sending stuck` long, `viewer silent` up to about 1 s | packets to the phone were lost or held back |
+| `sending stuck` short, `unacknowledged` and `viewer silent` long | the phone has the frames, its answers do not arrive, or the page is suspended |
+| `sending stuck` short, `unacknowledged` long, `viewer silent` up to about 1 s | the page is stuck on a frame |
+
+A page pings every second, so `viewer silent` up to about 1 s means nothing.
+
+The page names what it knows under "No picture": nothing received from the
+rover, the camera sends no frames, frames arrive damaged, or the browser is
+stuck on a frame.
 
 ### Camera
 
@@ -133,7 +184,7 @@ sensor needs for up to 1023 bytes, plus the interrupt latency.
 The rover is at 192.168.4.1. Its DHCP server names no router and no DNS server,
 which RFC 2131 allows (section 4.3.1, table 3: those options are not required).
 The aim is that the phone keeps mobile data for everything else and shows no
-sign-in page. This is untested on a phone.
+sign-in page. An iPhone 13 kept its 5G connection while it showed the video.
 
 In this mode the page shows no signal strength: `esp-radio` does not report it
 for a phone that joined. With `home-wifi` it is the home network's signal at
@@ -154,10 +205,11 @@ From the linked image:
 The heap is for Wi-Fi. By `esp-radio`'s defaults that is 10 fixed receive
 buffers and up to 32 receive and 32 send buffers of about 1.6 KB each, at most
 about 118 KB, plus the driver's own state and task stacks. All of them in use
-at once would not fit; the driver then drops packets, and TCP sends them again.
-With the network up and nobody joined, 110 KiB of the heap are free; under load
-it is not measured. The main stack reached 4,320 bytes with two viewers on the
-serial cable and 3,552 with the Wi-Fi network up and nobody joined.
+at once would not fit. The driver then drops what it receives; `esp-radio` keeps
+a packet to send and tries again, and the network stack waits for it. With the
+network up and nobody joined, 110 KiB of the heap are free. With one viewer over
+Wi-Fi it was 86 KiB or more, looked at every 5 s, and the main stack reached
+6,080 bytes.
 
 PSRAM holds the frame buffers (1.9 MB) and the sockets' buffers (35 KB for each
 connection).
@@ -165,8 +217,8 @@ connection).
 ## Measurements
 
 2026-12-15, ESP32-CAM with OV3660, desk scene in room light, compression 12.
-The Wi-Fi speed is **not measured**: the test PC's Wi-Fi did not receive the
-rover's network. Instead a test build carried the same server's packets over the serial
+The test PC's Wi-Fi did not receive the rover's network. Instead a test build
+carried the same server's packets over the serial
 cable at 921,600 baud, about 0.64 Mbit/s of video, to one script on a PC.
 
 | Size | Captured fps | Delivered fps | JPEG | Latency median / p95 | Video rate for every frame |
@@ -185,3 +237,38 @@ VGA by compression: 49.8 KB at 4, 29.3 at 10, 19.9 at 20, 16.2 at 30, 14.1 at 40
 Also over the cable: WebKit showed SVGA for 12 minutes without a lost
 connection, with no gap over 0.62 s between frames and the same free heap
 throughout. After a board reset the page had a picture again in 5.7 s.
+
+Over Wi-Fi, the firmware's log of one viewer for 2.8 minutes, SVGA at 12, the
+board on USB power: 27.3 to 27.5 fps sent in most 5 s intervals, no more than 3
+frames skipped in any of them until the viewer tried mirror, flip and the sizes,
+except while joining. Place
+and distance were not recorded. An earlier run had stalls, see above; its power
+supply, place and distance are unknown.
+
+### Recovery on a PC
+
+The firmware's `server.rs` on smoltcp, Linux as the phone, 35 KB frames at
+27.7 fps, 3 ms delay each way. The link drops everything for a while. Longest
+time without a frame, median / maximum of 7, before and after the two changes
+in [Lost packets](#lost-packets):
+
+| Link down | Before | After |
+|---|---|---|
+| 100 ms | 1722 / 5413 ms | 260 / 271 ms |
+| 300 ms | 1525 / 5613 ms | 467 / 471 ms |
+| 500 ms | 1974 / 1988 ms | 671 / 676 ms |
+| 800 ms | 1991 / 5279 ms | 876 / 989 ms |
+| 1200 ms | 3951 / 5480 ms | 1388 / 1391 ms |
+| 2000 ms | 3045 / 5423 ms | 2126 / 2210 ms |
+| 3000 ms | 3047 / 5278 ms | 3043 / 4351 ms |
+
+The connection was lost 8 times in the 56 trials before and never after. The
+4351 ms are one trial in which the repeat was lost too. Frame
+rate and latency with random loss, short pauses or a slow link did not change
+beyond the spread between runs. This says nothing about how often a real link
+fails.
+
+The same setup with other buffer sizes: a 64 KiB send buffer, filled again at
+24 KiB instead of 6, sent 27.7 instead of 22.3 fps over 12 Mbit/s with 10 ms
+delay. But 24 KiB alone cost 5 fps at 3 ms with 0.2 % loss, because smoltcp
+repeats everything after a lost packet. The sizes were left alone.
