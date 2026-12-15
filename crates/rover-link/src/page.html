@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#cfd5d4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#232a2c" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="data:,">
+<title>Rover</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --body: #cfd5d4;
+  --ink: #152022;
+  --dim: #46545a;
+  --key: #eceff0;
+  --edge: #a3adae;
+  --skip: #c2321c;
+  --lamp: #ffc61a;
+  --gap: 12px;
+  --digits: "DIN Alternate", Bahnschrift, "Roboto Condensed", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --body: #232a2c;
+    --ink: #e4eae9;
+    --dim: #9cabad;
+    --key: #364043;
+    --edge: #505d61;
+    --skip: #ff7a5e;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+body {
+  background: var(--body);
+  color: var(--ink);
+  font: 500 15px/1.2 system-ui, sans-serif;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: none;
+}
+
+/* Portrait: picture on top at full width, controls at the thumb. */
+main {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+.screen {
+  position: relative;
+  flex: 0 1 75vw;
+  min-height: 0;
+  background: #000;
+}
+.screen canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.console {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--gap);
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
+  padding: 14px 16px max(16px, env(safe-area-inset-bottom));
+}
+
+/* Landscape: picture at full height, console beside it. */
+@media (min-aspect-ratio: 1/1) {
+  main {
+    --side: calc(env(safe-area-inset-left) + env(safe-area-inset-right));
+    display: grid;
+    grid-template-columns:
+      minmax(0, calc(100dvh * 4 / 3))
+      clamp(272px, calc(100vw - var(--side) - 100dvh * 4 / 3), 360px);
+    justify-content: center;
+  }
+  .console { gap: 24px; padding-block: 24px; }
+}
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .console { gap: 8px; padding-block: 10px max(10px, env(safe-area-inset-bottom)); }
+}
+
+/* The picture's state, only when it is not live. */
+.state {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 6px;
+  text-align: center;
+  color: #fff;
+  background: rgb(0 0 0 / .62);
+}
+.state[hidden] { display: none; }
+.state b { font-size: 22px; font-weight: 600; }
+.state span { color: #d3dadb; font-variant-numeric: tabular-nums; min-height: 1.2em; }
+
+.readouts {
+  display: grid;
+  grid-template-columns: minmax(0, 62fr) minmax(0, 66fr) minmax(0, 120fr) minmax(0, 78fr);
+  column-gap: 8px;
+}
+.readouts div { display: flex; flex-direction: column-reverse; white-space: nowrap; }
+.readouts dt { color: var(--dim); font-size: 13px; }
+.readouts dd {
+  font: 700 22px/1.2 var(--digits);
+  font-variant-numeric: tabular-nums lining-nums;
+}
+.readouts small { font: 500 13px/1 system-ui, sans-serif; color: var(--dim); margin-left: 2px; }
+@media (min-aspect-ratio: 1/1) {
+  .readouts { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); row-gap: 6px; }
+}
+@media (min-aspect-ratio: 1/1) and (min-height: 481px) {
+  .readouts { row-gap: 20px; }
+  .readouts dd { font-size: 26px; }
+}
+
+/* One column per captured frame, swept like a scope. */
+.strip { position: relative; flex: 1 1 36px; min-height: 28px; max-height: 64px; }
+.strip canvas { position: absolute; left: 0; top: 0; width: calc(100% - 50px); height: 100%; }
+.strip span {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% / 3);
+  transform: translateY(50%);
+  color: var(--dim);
+  font-size: 13px;
+}
+
+fieldset { border: 0; padding: 0; min-width: 0; display: grid; gap: var(--gap); }
+fieldset:disabled { opacity: .45; }
+@media (min-aspect-ratio: 1/1) and (min-height: 481px) {
+  .strip { flex: none; height: 96px; max-height: none; }
+  fieldset { margin-top: auto; }
+}
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) { fieldset { gap: 6px; } }
+
+.sizes, .keys { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+.sizes label, .keys button {
+  display: grid;
+  place-items: center;
+  height: 48px;
+  background: var(--key);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  font: inherit;
+  cursor: pointer;
+}
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .sizes label, .keys button { height: 44px; }
+}
+.sizes { position: relative; }
+.sizes label { border-right-width: 0; }
+.sizes label:first-of-type { border-radius: 8px 0 0 8px; }
+.sizes label:last-of-type { border-radius: 0 8px 8px 0; border-right-width: 1px; }
+.sizes input { position: absolute; opacity: 0; pointer-events: none; }
+.sizes label:has(:checked), .keys [aria-pressed=true] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--body);
+}
+.keys { gap: 10px; }
+.keys button { border-radius: 8px; padding: 0; }
+.keys #flash[aria-pressed=true] { background: var(--lamp); border-color: var(--lamp); color: #1c1500; }
+.sizes label:has(:focus-visible), button:focus-visible, input:focus-visible {
+  outline: 3px solid #2479d8;
+  outline-offset: 2px;
+  z-index: 1;
+}
+:disabled, fieldset:disabled label { cursor: default; }
+
+.slider { display: grid; grid-template-columns: auto 1fr 2ch; align-items: center; gap: 12px; }
+.slider output { text-align: right; font-variant-numeric: tabular-nums; }
+input[type=range] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 44px;
+  background: none;
+  cursor: pointer;
+}
+input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--edge); }
+input[type=range]::-moz-range-track { height: 4px; border-radius: 2px; background: var(--edge); }
+input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 32px;
+  margin-top: -14px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--ink);
+}
+input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; border-radius: 5px; background: var(--ink); }
+</style>
+</head>
+<body>
+<main>
+  <div class="screen">
+    <canvas id="picture" width="800" height="600" role="img" aria-label="Camera picture"></canvas>
+    <div class="state" id="state" role="status"><b id="title">Connecting</b><span id="detail"></span></div>
+  </div>
+  <section class="console" aria-label="Camera">
+    <dl class="readouts">
+      <div><dt>fps</dt><dd><span id="fps">–</span><small id="capture"></small></dd></div>
+      <div><dt>latency</dt><dd><span id="latency">–</span><small>ms</small></dd></div>
+      <div><dt>picture</dt><dd id="resolution">–</dd></div>
+      <div><dt>signal</dt><dd><span id="signal">–</span><small>dBm</small></dd></div>
+    </dl>
+    <div class="strip"><canvas id="strip" role="img" aria-label="Latency of each captured frame"></canvas><span aria-hidden="true">100 ms</span></div>
+    <fieldset id="controls" disabled>
+      <div class="sizes" id="sizes" role="radiogroup" aria-label="Picture size">
+        <label title="1"><input type="radio" name="size" value="0">QVGA</label>
+        <label title="2"><input type="radio" name="size" value="1">VGA</label>
+        <label title="3"><input type="radio" name="size" value="2">SVGA</label>
+        <label title="4"><input type="radio" name="size" value="3">XGA</label>
+        <label title="5"><input type="radio" name="size" value="4">UXGA</label>
+      </div>
+      <div class="slider">
+        <label for="quality">Compression</label>
+        <input type="range" id="quality" min="4" max="40" value="12">
+        <output id="scale" for="quality">12</output>
+      </div>
+      <div class="keys">
+        <button type="button" id="mirror" aria-pressed="false" title="M">Mirror</button>
+        <button type="button" id="flip" aria-pressed="false" title="F">Flip</button>
+        <button type="button" id="flash" aria-pressed="false" title="L">Flash</button>
+      </div>
+    </fieldset>
+  </section>
+</main>
+<script>
+'use strict';
+// The other end of crates/rover-link/src/message.rs.
+const FRAME = 1, STATUS = 2, PONG = 3, ACK = 0x81, PING = 0x82, SET = 0x83;
+const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
+
+const $ = id => document.getElementById(id);
+const picture = $('picture').getContext('2d', { alpha: false });
+const keys = [[MIRROR, $('mirror')], [FLIP, $('flip')], [FLASH, $('flash')]];
+const radios = [...document.querySelectorAll('#sizes input')];
+
+// ---- Connection
+
+const CONNECT_MS = 4000;  // an attempt that takes longer is given up
+const SILENCE_MS = 5000;  // the rover sends a status every second
+const STALE_MS = 1000;    // an older picture is marked as not live
+
+let socket = null;
+let attemptAt = 0, heardAt = 0, pingAt = 0, retryAt = 0, retryMs = 0;
+let lostAt = performance.now(), failed = false, connected = false, seen = false;
+
+function connect() {
+  attemptAt = heardAt = performance.now();
+  retryAt = 0;
+  const ws = socket = new WebSocket(`ws://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    if (ws !== socket) return;
+    heardAt = performance.now();
+    clock = null;
+    ping();
+  };
+  ws.onmessage = e => { if (ws === socket && e.data instanceof ArrayBuffer) receive(e.data); };
+  ws.onclose = () => { if (ws === socket) lose(); };
+}
+
+function lose() {
+  const old = socket;
+  socket = null;
+  if (old) old.close();
+  if (connected) lostAt = performance.now();
+  else failed = true;
+  connected = false;
+  waiting = null;
+  drawn = [];
+  lastSeq = null;
+  $('controls').disabled = true;
+  // Quick at first, then every 2 s.
+  retryMs = Math.min(2000, retryMs * 2 || 250);
+  retryAt = performance.now() + retryMs;
+  show();
+}
+
+function send(bytes) {
+  if (socket && socket.readyState === WebSocket.OPEN) socket.send(bytes);
+}
+
+function sendNumber(kind, value) {
+  const dv = new DataView(new ArrayBuffer(8));
+  dv.setUint8(0, kind);
+  dv.setUint32(4, value, true);
+  send(dv.buffer);
+}
+
+function receive(buffer) {
+  const now = heardAt = performance.now();
+  const dv = new DataView(buffer);
+  const kind = buffer.byteLength ? dv.getUint8(0) : 0;
+  if (kind === FRAME && buffer.byteLength > 16) {
+    waiting = { seq: dv.getUint32(4, true), captured: deviceMs(dv), jpeg: new Uint8Array(buffer, 16) };
+    decode();
+  } else if (kind === STATUS && buffer.byteLength >= 8) {
+    if (!connected) {
+      connected = true;
+      connectedAt = now;
+      failed = false;
+      retryMs = 0;
+      $('controls').disabled = false;
+    }
+    applyStatus(dv);
+  } else if (kind === PONG && buffer.byteLength >= 16) {
+    pong(dv, now);
+  }
+}
+
+// ---- Clock: which page time is a device time?
+
+let clock = null, connectedAt = 0;
+
+const deviceMs = dv => (dv.getUint32(8, true) + dv.getUint32(12, true) * 2 ** 32) / 1000;
+
+function ping() {
+  pingAt = performance.now();
+  sendNumber(PING, Math.round(pingAt) >>> 0);
+}
+
+// The error of one sample is at most half its round trip. Keep the quickest
+// sample; its worth fades by 0.1 ms per second, as both clocks drift.
+function pong(dv, now) {
+  const trip = (Math.round(now) - dv.getUint32(4, true)) >>> 0;
+  if (!clock || trip <= clock.trip + (now - clock.at) * 1e-4) {
+    clock = { trip, at: now, offset: deviceMs(dv) - (now - trip / 2) };
+  }
+}
+
+// ---- Picture
+
+let waiting = null, decoding = false;
+let drawn = [];           // of the last second: when, latency
+let drawnAt = 0, lastSeq = null;
+
+// One frame decodes at a time, off the main thread, and only the newest
+// waits. A frame is acknowledged when its decoding starts, so a slow phone
+// slows the rover down instead of piling up frames.
+async function decode() {
+  if (decoding) return;
+  decoding = true;
+  while (waiting) {
+    const frame = waiting, from = socket;
+    waiting = null;
+    sendNumber(ACK, frame.seq);
+    try {
+      const image = await createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' }));
+      if (from === socket) draw(frame, image);
+      image.close();
+    } catch { /* a damaged JPEG counts as skipped */ }
+  }
+  decoding = false;
+}
+
+function draw(frame, image) {
+  const canvas = picture.canvas;
+  if (canvas.width !== image.width || canvas.height !== image.height) {
+    canvas.width = image.width;
+    canvas.height = image.height;
+  }
+  picture.drawImage(image, 0, 0);
+  drawnAt = performance.now();
+  const latency = clock ? Math.max(0, drawnAt + clock.offset - frame.captured) : 0;
+  drawn.push({ at: drawnAt, latency });
+  sweep(frame.seq, latency);
+  lastSeq = frame.seq;
+  if (!$('state').hidden) show();
+  seen = true;
+}
+
+// ---- Strip: a bar per captured frame, as high as its latency; a mark on
+// the base line for each one skipped. Full height is 300 ms.
+
+const strip = $('strip').getContext('2d');
+const COLUMN = 4, FULL_MS = 300;
+let columns = 0, colors = {};
+
+function sizeStrip() {
+  const canvas = strip.canvas, scale = devicePixelRatio || 1;
+  canvas.width = canvas.clientWidth * scale;
+  canvas.height = canvas.clientHeight * scale;
+  strip.setTransform(scale, 0, 0, scale, 0, 0);
+  columns = Math.max(1, Math.floor((canvas.clientWidth + 1) / COLUMN));
+  const css = getComputedStyle(document.documentElement);
+  colors = Object.fromEntries(['ink', 'edge', 'skip'].map(n => [n, css.getPropertyValue('--' + n)]));
+  for (let i = 0; i < columns; i++) column(i);
+}
+
+function column(index, height = 0, color = '') {
+  const x = (index % columns) * COLUMN, h = strip.canvas.clientHeight;
+  strip.clearRect(x, 0, COLUMN, h);
+  strip.fillStyle = colors.edge;
+  strip.fillRect(x, h - 1, COLUMN, 1);
+  strip.fillRect(x, Math.round(h * (1 - 100 / FULL_MS)), COLUMN, 1);
+  if (height) {
+    strip.fillStyle = color;
+    strip.fillRect(x, h - height, COLUMN - 1, height);
+  }
+}
+
+function sweep(seq, latency) {
+  const skipped = lastSeq === null ? 0 : Math.min(columns, (seq - lastSeq - 1) >>> 0);
+  for (let i = skipped; i > 0; i--) column(seq - i + columns, 4, colors.skip);
+  const h = strip.canvas.clientHeight;
+  column(seq, Math.max(2, Math.min(h, h * latency / FULL_MS)), colors.ink);
+  for (let i = 1; i <= 5; i++) column(seq + i);
+}
+
+new ResizeObserver(sizeStrip).observe(strip.canvas);
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', sizeStrip);
+
+// ---- Readouts and state
+
+const text = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value; };
+
+// 0 is unknown for both.
+let captureFps = 0, rssi = 0;
+
+function readouts() {
+  const now = performance.now();
+  drawn = drawn.filter(d => now - d.at < 1000);
+  const n = drawn.length;
+  // Intervals, not frames: 25 fps reads 25 wherever the second starts.
+  const fps = n > 1 ? (n - 1) * 1000 / (drawn[n - 1].at - drawn[0].at) : n;
+  const live = connected && n > 0;
+  text('fps', live ? String(Math.round(fps)) : '–');
+  text('capture', live && captureFps ? `of ${Math.round(captureFps)}` : '');
+  text('latency', live ? String(Math.round(drawn.reduce((sum, d) => sum + d.latency, 0) / n)) : '–');
+  text('resolution', live ? `${picture.canvas.width}×${picture.canvas.height}` : '–');
+  text('signal', connected && rssi ? String(rssi).replace('-', '−') : '–');
+}
+
+const seconds = since => `${Math.max(1, Math.floor((performance.now() - since) / 1000))} s`;
+
+function show() {
+  const now = performance.now();
+  const since = Math.max(drawnAt, connectedAt);
+  let title = '', detail = '';
+  if (connected && now - since > STALE_MS) {
+    title = 'No picture';
+    detail = `for ${seconds(since)}`;
+  } else if (connected && drawnAt < connectedAt) {
+    title = seen ? 'Reconnecting' : 'Connecting';
+  } else if (!connected && seen) {
+    title = 'Connection lost';
+    detail = `Reconnecting, ${seconds(lostAt)}`;
+  } else if (!connected) {
+    title = failed ? 'The rover does not answer' : 'Connecting';
+    detail = failed ? `Trying again, ${seconds(lostAt)}` : '';
+  }
+  $('state').hidden = !title;
+  if (title) {
+    text('title', title);
+    text('detail', detail);
+  }
+}
+
+setInterval(() => {
+  const now = performance.now();
+  if (document.hidden) return;
+  if (!socket) {
+    if (now >= retryAt) connect();
+  } else if (now - heardAt > (socket.readyState === WebSocket.OPEN ? SILENCE_MS : CONNECT_MS)) {
+    lose();
+  } else if (now - pingAt >= 1000) {
+    ping();
+  }
+  show();
+}, 250);
+setInterval(readouts, 500);
+
+// A hidden page takes no video. iOS would cut the socket anyway.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (socket) lose();
+  } else {
+    retryMs = retryAt = 0;
+    if (!socket) connect();
+  }
+});
+
+// ---- Controls
+
+// The rover's settings are the truth, but a status that was already on its
+// way must not undo a change just made here.
+const touched = {};
+
+function set(field, value) {
+  touched[field] = performance.now();
+  send(new Uint8Array([SET, field, value, 0]));
+}
+
+function applyStatus(dv) {
+  rssi = dv.getInt8(1);
+  captureFps = dv.getUint16(2, true) / 10;
+  const toggles = dv.getUint8(6);
+  const settled = field => !(performance.now() - touched[field] < 1500);
+  if (settled(SIZE)) radios.forEach(r => { r.checked = Number(r.value) === dv.getUint8(4); });
+  if (settled(QUALITY)) showQuality(dv.getUint8(5));
+  keys.forEach(([field, key], bit) => {
+    if (settled(field)) key.setAttribute('aria-pressed', String((toggles >> bit & 1) === 1));
+  });
+}
+
+function showQuality(value) {
+  $('quality').value = value;
+  $('scale').textContent = value;
+}
+
+radios.forEach(r => r.addEventListener('change', () => set(SIZE, Number(r.value))));
+
+let qualityTimer = 0;
+$('quality').addEventListener('input', () => {
+  touched[QUALITY] = performance.now();
+  $('scale').textContent = $('quality').value;
+  // While dragging, at most one message per 150 ms, the last one included.
+  qualityTimer ||= setTimeout(() => {
+    qualityTimer = 0;
+    set(QUALITY, Number($('quality').value));
+  }, 150);
+});
+
+for (const [field, key] of keys) {
+  key.addEventListener('click', () => {
+    const on = key.getAttribute('aria-pressed') !== 'true';
+    key.setAttribute('aria-pressed', String(on));
+    set(field, on ? 1 : 0);
+  });
+}
+
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  const key = { m: $('mirror'), f: $('flip'), l: $('flash') }[e.key.toLowerCase()] || radios[e.key - 1];
+  if (key) key.click();
+});
+
+sizeStrip();
+connect();
+</script>
+</body>
+</html>

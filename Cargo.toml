@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/rover-drive", "firmware"]
+members = ["crates/*", "firmware"]
 
 [workspace.package]
 version = "0.1.0"
