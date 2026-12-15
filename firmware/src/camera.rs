@@ -74,7 +74,7 @@ impl Camera {
     }
 
     /// Frames that reached the end, whether or not a buffer was free.
-    fn finished(&self) -> u32 {
+    pub fn finished(&self) -> u32 {
         let stats = self.capture.stats();
         stats
             .frames

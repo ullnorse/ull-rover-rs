@@ -20,8 +20,8 @@ use embassy_time::{Duration, Instant, TimeoutError, Timer, with_deadline, with_t
 use rover_link::http::{self, PageHead, Request};
 use rover_link::ws::{self, Event};
 use rover_link::{
-    CLIENT_SILENCE_MS, ClientMessage, FrameInfo, PAGE, STATUS_INTERVAL_MS, SendWindow, Status,
-    WINDOW,
+    CLIENT_SILENCE_MS, ClientMessage, FrameInfo, GapWatch, Moment, PAGE, Recovery,
+    STATUS_INTERVAL_MS, SendWindow, Status, WINDOW,
 };
 use ull_esp_board_esp32_cam::psram_buffer;
 use ull_esp_platform::camera::FRAMES;
@@ -46,9 +46,24 @@ pub const SOCKETS: usize = WORKERS + 1;
 /// be reachable by DMA, and internal RAM is short.
 const RX_BYTES: usize = 1024;
 const TX_BYTES: usize = 32 * 1024;
+/// Room that frames and the page leave in the send buffer, so a probe still
+/// fits when nothing gets out. See [`Recovery`].
+const PROBE_BYTES: usize = 512;
+/// Pause between the segments of a probe. Written at once they would go out
+/// as one.
+const PROBE_PAUSE: Duration = Duration::from_millis(2);
+/// How often to look whether the send buffer went down.
+const DRAIN_POLL: Duration = Duration::from_millis(5);
+/// The same while waiting for something else at the same time.
+const IDLE_POLL: Duration = Duration::from_millis(20);
 /// A video takes its next frame once no more than this is left in the send
 /// buffer: enough to keep the link busy, too little to go stale.
 const PIPELINE_BYTES: usize = 6 * 1024;
+
+/// After an outage, the longest wait for the acknowledgement of frames that
+/// TCP has delivered. The acknowledgements are lost with the rest, and the
+/// phone's own TCP may repeat them seconds later.
+const ACK_WAIT: Duration = Duration::from_millis(100);
 
 /// Longest wait for a request. Browsers open connections they may not use.
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
@@ -66,12 +81,16 @@ const LINGER: Duration = Duration::from_secs(2);
 const RESET_WAIT: Duration = Duration::from_millis(200);
 const STATUS_INTERVAL: Duration = Duration::from_millis(STATUS_INTERVAL_MS as u64);
 
+/// At most one line about a gap in this time, for each viewer.
+const GAP_LOG_INTERVAL: Duration = Duration::from_secs(2);
+
 const BUSY: &str =
     "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 static SENT: AtomicU32 = AtomicU32::new(0);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 static VIEWERS_NOW: AtomicU32 = AtomicU32::new(0);
+static LONGEST_GAP_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Frames since boot, all viewers together.
 #[derive(Copy, Clone)]
@@ -100,6 +119,12 @@ pub fn counters() -> Counters {
 /// Videos open now.
 pub fn viewers() -> u32 {
     VIEWERS_NOW.load(Ordering::Relaxed)
+}
+
+/// The longest time a viewer went without a new picture since the last call.
+/// A gap counts when it ends.
+pub fn take_longest_gap_ms() -> u32 {
+    LONGEST_GAP_MS.swap(0, Ordering::Relaxed)
 }
 
 /// Why a connection ended before its time.
@@ -151,17 +176,23 @@ pub fn start(
         let (tx, request) = rest.split_at_mut(TX_BYTES);
         let mut socket = TcpSocket::new(stack, rx, tx);
         socket.set_nagle_enabled(false);
-        let connection = Connection { socket, index };
-        spawner.spawn(worker(connection, request, camera).map_err(|_| StartError::Task("http"))?);
+        let connection = Connection {
+            socket,
+            index,
+            camera,
+            recovery: Recovery::default(),
+            watch: None,
+        };
+        spawner.spawn(worker(connection, request).map_err(|_| StartError::Task("http"))?);
     }
     Ok(())
 }
 
 #[embassy_executor::task(pool_size = WORKERS)]
-async fn worker(mut connection: Connection, request: &'static mut [u8], camera: &'static Camera) {
+async fn worker(mut connection: Connection, request: &'static mut [u8]) {
     loop {
         crate::listen::accept(&mut connection.socket, connection.index, PORT).await;
-        if connection.serve(request, camera).await.is_ok() {
+        if connection.serve(request).await.is_ok() {
             connection.finish().await;
         }
         connection.reset().await;
@@ -171,11 +202,68 @@ async fn worker(mut connection: Connection, request: &'static mut [u8], camera: 
 struct Connection {
     socket: TcpSocket<'static>,
     index: usize,
+    camera: &'static Camera,
+    recovery: Recovery,
+    /// While it is a video.
+    watch: Option<Watch>,
+}
+
+/// Follows one viewer, for the log.
+struct Watch {
+    gaps: GapWatch,
+    heard: Instant,
+    unread: usize,
+    /// Since when the viewer has every frame sent to it, some of them not
+    /// acknowledged.
+    unacknowledged: Option<Instant>,
+    /// Nothing got out for a while, and the viewer was not heard since.
+    cut: bool,
+    /// When the window was last opened without an acknowledgement.
+    released: Instant,
+    logged: Option<Instant>,
+}
+
+impl Watch {
+    fn new(camera: &Camera) -> Self {
+        let now = Instant::now();
+        Self {
+            gaps: GapWatch::new(now.as_millis(), camera.finished()),
+            heard: now,
+            unread: 0,
+            unacknowledged: None,
+            cut: false,
+            released: now,
+            logged: None,
+        }
+    }
+
+    /// `unread` bytes are there to read. What arrived before an outage may be
+    /// read after it and is no news then.
+    fn received(&mut self, now: Instant, unread: usize) {
+        if unread > self.unread {
+            self.heard = now;
+            self.cut = false;
+        }
+        self.unread = unread;
+    }
+
+    /// The viewer has a new picture.
+    fn shown(&mut self, index: usize, camera: &Camera) {
+        self.unacknowledged = None;
+        let now = Instant::now();
+        let gap = self.gaps.shown(now.as_millis(), camera.finished());
+        let length = u32::try_from(gap.length_ms).unwrap_or(u32::MAX);
+        LONGEST_GAP_MS.fetch_max(length, Ordering::Relaxed);
+        if gap.is_long() && self.logged.is_none_or(|at| now >= at + GAP_LOG_INTERVAL) {
+            self.logged = Some(now);
+            log::warn!("viewer {index}: {gap}");
+        }
+    }
 }
 
 impl Connection {
     /// Answers one request. `Ok` means the connection can be closed in order.
-    async fn serve(&mut self, buffer: &mut [u8], camera: &Camera) -> Result<(), Lost> {
+    async fn serve(&mut self, buffer: &mut [u8]) -> Result<(), Lost> {
         let Some(request) = self.request(buffer).await? else {
             return Ok(());
         };
@@ -197,7 +285,15 @@ impl Connection {
                 };
                 self.reply(response.as_bytes(), end).await?;
                 log::info!("viewer {} joined", self.index);
-                let result = self.video(camera).await;
+                self.watch = Some(Watch::new(self.camera));
+                let result = self.video().await;
+                if let Some(watch) = self.watch.take() {
+                    let now = Instant::now().as_millis();
+                    let gap = watch.gaps.so_far(now, self.camera.finished());
+                    if gap.is_long() {
+                        log::warn!("viewer {}: at the end {gap}", self.index);
+                    }
+                }
                 match &result {
                     Ok(()) => log::info!("viewer {} left", self.index),
                     Err(lost) => log::info!("viewer {} lost: {lost}", self.index),
@@ -228,12 +324,15 @@ impl Connection {
     }
 
     /// Runs a WebSocket until the viewer closes it.
-    async fn video(&mut self, camera: &Camera) -> Result<(), Lost> {
+    async fn video(&mut self) -> Result<(), Lost> {
+        let camera = self.camera;
         let mut receiver = ws::Receiver::new();
         let mut window = SendWindow::<WINDOW>::new();
         let mut last_sent: Option<u32> = None;
         let mut heard = Instant::now();
         let mut status_at = heard;
+        // Since when the next frame could go out.
+        let mut ready: Option<Instant> = None;
         loop {
             // Checked here, not left to the timer below: that one is never
             // ready at once, so on a slow link, where a newer frame always
@@ -251,27 +350,53 @@ impl Connection {
                 self.reply(&status, now + STALLED).await?;
                 status_at = now + STATUS_INTERVAL;
             }
+            self.observe();
+            self.probe().await?;
+            if let Some(watch) = &mut self.watch
+                && window.in_flight() > 0
+                && self.socket.send_queue() == 0
+            {
+                let since = *watch.unacknowledged.get_or_insert(now);
+                // Only after an outage: otherwise the page is slow or
+                // suspended, and the window is there to wait for it.
+                if watch.cut && now >= since.max(watch.released) + ACK_WAIT {
+                    window.release();
+                    watch.released = now;
+                }
+            }
 
             let may_send = window.can_send(last_sent.map_or(0, |seq| seq.wrapping_add(1)));
+            let since = *ready.get_or_insert(now);
+            if !may_send {
+                ready = None;
+            }
             let index = self.index;
             let frame = async {
                 if !may_send {
                     pending::<()>().await;
                 }
                 // Only then is the frame taken, so it is the newest.
-                turns::wait(index).await;
+                turns::wait(index, since).await;
                 camera.frame(last_sent).await
             };
-            let wake = Timer::at(status_at.min(heard + SILENCE));
+            let mut wake = status_at.min(heard + SILENCE);
+            if self.socket.send_queue() > 0 || window.in_flight() > 0 {
+                wake = wake.min(Instant::now() + IDLE_POLL);
+            }
             // In this order: everything the viewer said comes before the
             // next frame.
-            match select3(self.socket.read(receiver.space()), wake, frame).await {
+            match select3(self.socket.read(receiver.space()), Timer::at(wake), frame).await {
                 Either3::First(read) => {
                     let count = read?;
                     if count == 0 {
                         return Ok(());
                     }
                     heard = Instant::now();
+                    if let Some(watch) = &mut self.watch {
+                        let unread = self.socket.recv_queue();
+                        watch.received(heard, count + unread);
+                        watch.unread = unread;
+                    }
                     receiver.advance(count);
                     while let Some(event) = receiver.next().map_err(Lost::Protocol)? {
                         match event {
@@ -280,7 +405,15 @@ impl Connection {
                                 self.reply(&pong, Instant::now() + STALLED).await?;
                                 window.open();
                             }
-                            Event::Message(ClientMessage::Ack { seq }) => window.ack(seq),
+                            Event::Message(ClientMessage::Ack { seq }) => {
+                                let before = window.in_flight();
+                                window.ack(seq);
+                                if window.in_flight() < before
+                                    && let Some(watch) = &mut self.watch
+                                {
+                                    watch.shown(self.index, camera);
+                                }
+                            }
                             Event::Message(ClientMessage::Set(setting)) => {
                                 log::info!("viewer {}: {setting:?}", self.index);
                                 camera.set(setting);
@@ -318,9 +451,40 @@ impl Connection {
                     let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last) - 1);
                     SKIPPED.fetch_add(skipped, Ordering::Relaxed);
                     last_sent = Some(seq);
+                    ready = None;
                 }
             }
         }
+    }
+
+    /// Looks at the socket: what it got out since the last time, and for a
+    /// video what tells the causes of a gap apart. Returns whether the other
+    /// end confirmed data.
+    fn observe(&mut self) -> bool {
+        let now = Instant::now();
+        let queued = self.socket.send_queue();
+        let progress = self.recovery.observe(now.as_millis(), queued);
+        if let Some(watch) = &mut self.watch {
+            watch.received(now, self.socket.recv_queue());
+            watch.cut |= self.recovery.stuck_ms(now.as_millis()) >= Recovery::WAIT_MS;
+            watch.gaps.observe(&Moment {
+                queued,
+                stuck_ms: self.recovery.stuck_ms(now.as_millis()),
+                unread_ms: watch
+                    .unacknowledged
+                    .map_or(0, |since| now.saturating_duration_since(since).as_millis()),
+                silent_ms: now.saturating_duration_since(watch.heard).as_millis(),
+                heap_free: crate::heap::free_internal(),
+            });
+        }
+        progress
+    }
+
+    /// Writes what fits, at least a byte.
+    async fn write(&mut self, bytes: &[u8]) -> Result<usize, Lost> {
+        let count = self.socket.write(bytes).await?;
+        self.recovery.wrote(Instant::now().as_millis(), count);
+        Ok(count)
     }
 
     /// Writes something short, for which no video needs to wait.
@@ -328,7 +492,7 @@ impl Connection {
         with_deadline(end, async {
             let mut rest = bytes;
             while !rest.is_empty() {
-                let count = self.socket.write(rest).await?;
+                let count = self.write(rest).await?;
                 rest = &rest[count..];
             }
             Ok(())
@@ -336,33 +500,68 @@ impl Connection {
         .await?
     }
 
-    /// Writes `bytes` to the send buffer.
+    /// Writes `bytes` to the send buffer, all but [`PROBE_BYTES`] of it.
     async fn send(&mut self, sending: &Sending, bytes: &[u8], end: Instant) -> Result<(), Lost> {
         let mut rest = bytes;
         while !rest.is_empty() {
-            let count = with_deadline(end, self.socket.write(rest)).await??;
-            sending.progress();
-            rest = &rest[count..];
+            if self.observe() {
+                sending.progress();
+            }
+            let room = (TX_BYTES - PROBE_BYTES).saturating_sub(self.socket.send_queue());
+            if room > 0 {
+                let count = self.write(&rest[..room.min(rest.len())]).await?;
+                sending.progress();
+                rest = &rest[count..];
+                continue;
+            }
+            if self.recovery.probe(Instant::now().as_millis()) {
+                for _ in 0..Recovery::PROBES.min(rest.len()) {
+                    if self.socket.can_send() {
+                        self.write(&rest[..1]).await?;
+                        rest = &rest[1..];
+                        Timer::after(PROBE_PAUSE).await;
+                    }
+                }
+            }
+            self.still_sending(end)?;
+            Timer::after(DRAIN_POLL).await;
         }
         Ok(())
     }
 
     /// Waits until at most `left` bytes are in the send buffer.
     async fn drain(&mut self, sending: &Sending, left: usize, end: Instant) -> Result<(), Lost> {
-        let mut queued = self.socket.send_queue();
-        while queued > left {
-            if !self.socket.may_send() {
-                return Err(Lost::Reset);
-            }
-            if Instant::now() >= end {
-                return Err(Lost::Stalled);
-            }
-            Timer::after_millis(5).await;
-            let now = self.socket.send_queue();
-            if now < queued {
+        while self.socket.send_queue() > left {
+            self.still_sending(end)?;
+            Timer::after(DRAIN_POLL).await;
+            if self.observe() {
                 sending.progress();
             }
-            queued = now;
+            self.probe().await?;
+        }
+        Ok(())
+    }
+
+    fn still_sending(&self, end: Instant) -> Result<(), Lost> {
+        if !self.socket.may_send() {
+            return Err(Lost::Reset);
+        }
+        if Instant::now() >= end {
+            return Err(Lost::Stalled);
+        }
+        Ok(())
+    }
+
+    /// Between two messages of a video: sends a few bytes that mean nothing
+    /// when the ones before do not arrive.
+    async fn probe(&mut self) -> Result<(), Lost> {
+        if self.watch.is_some() && self.recovery.probe(Instant::now().as_millis()) {
+            for _ in 0..Recovery::PROBES {
+                if self.socket.send_capacity() - self.socket.send_queue() >= ws::FILLER.len() {
+                    self.write(&ws::FILLER).await?;
+                    Timer::after(PROBE_PAUSE).await;
+                }
+            }
         }
         Ok(())
     }
@@ -381,6 +580,7 @@ impl Connection {
 
     /// Ends what is left of the connection, so the socket can listen again.
     async fn reset(&mut self) {
+        self.recovery = Recovery::default();
         // After an orderly close a reset would be noise.
         if !matches!(self.socket.state(), State::Closed | State::TimeWait) {
             self.socket.abort();

@@ -17,6 +17,7 @@ use crate::camera::{Camera, Losses};
 use crate::server::Counters;
 
 mod camera;
+mod heap;
 mod listen;
 mod network;
 mod server;
@@ -107,18 +108,21 @@ async fn report(camera: &Camera) -> ! {
         last = (now, counters);
 
         let captured_x10 = camera.fps_x10();
-        let free = |capability: MemoryCapability| esp_alloc::HEAP.free_caps(capability.into());
+        let free = heap::free_internal();
+        let free_psram = esp_alloc::HEAP.free_caps(MemoryCapability::External.into());
         let (stack, stack_size) = runtime::main_stack_peak();
         log::info!(
-            "captured {}.{} fps, sent {}.{} fps, skipped {skipped}, viewers {}, \
-             free {} KiB + {} KiB PSRAM, stack {stack} of {stack_size}",
+            "captured {}.{} fps, sent {}.{} fps, skipped {skipped}, longest gap {} ms, \
+             viewers {}, free {} KiB, lowest {} KiB, PSRAM {} KiB, stack {stack} of {stack_size}",
             captured_x10 / 10,
             captured_x10 % 10,
             sent_x10 / 10,
             sent_x10 % 10,
+            server::take_longest_gap_ms(),
             server::viewers(),
-            free(MemoryCapability::Internal) / 1024,
-            free(MemoryCapability::External) / 1024,
+            free / 1024,
+            heap::lowest_internal() / 1024,
+            free_psram / 1024,
         );
         let losses = camera.losses();
         if losses != last_losses {

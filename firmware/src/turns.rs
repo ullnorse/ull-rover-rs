@@ -58,9 +58,10 @@ fn others_sending(index: usize) -> bool {
     })
 }
 
-/// Waits for the connections other than `index`, for [`PATIENCE`] at most.
-pub async fn wait(index: usize) {
-    let end = Instant::now() + PATIENCE;
+/// Waits for the connections other than `index`, until [`PATIENCE`] after
+/// `since` at most.
+pub async fn wait(index: usize, since: Instant) {
+    let end = since + PATIENCE;
     while others_sending(index) && Instant::now() < end {
         Timer::after(POLL).await;
     }
