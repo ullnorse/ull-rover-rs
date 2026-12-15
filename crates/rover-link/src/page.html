@@ -289,7 +289,7 @@ function lose() {
   if (connected) lostAt = performance.now();
   else failed = true;
   connected = false;
-  waiting = null;
+  waiting = decoding = null;
   drawn = [];
   lastSeq = null;
   $('controls').disabled = true;
@@ -353,7 +353,9 @@ function pong(dv, now) {
 
 // ---- Picture
 
-let waiting = null, decoding = false;
+let waiting = null;
+let decoding = null;      // the socket whose frame is being decoded
+let decodeAt = 0, damagedAt = 0;
 let drawn = [];           // of the last second: when, latency
 let drawnAt = 0, lastSeq = null;
 
@@ -361,19 +363,23 @@ let drawnAt = 0, lastSeq = null;
 // waits. A frame is acknowledged when its decoding starts, so a slow phone
 // slows the rover down instead of piling up frames.
 async function decode() {
-  if (decoding) return;
-  decoding = true;
-  while (waiting) {
-    const frame = waiting, from = socket;
+  const from = socket;
+  if (decoding === from) return;
+  decoding = from;
+  while (waiting && from === socket) {
+    const frame = waiting;
     waiting = null;
+    decodeAt = performance.now();
     sendNumber(ACK, frame.seq);
     try {
       const image = await createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' }));
       if (from === socket) draw(frame, image);
       image.close();
-    } catch { /* a damaged JPEG counts as skipped */ }
+    } catch {
+      damagedAt = performance.now(); // counts as skipped
+    }
   }
-  decoding = false;
+  if (decoding === from) decoding = null;
 }
 
 function draw(frame, image) {
@@ -457,13 +463,24 @@ function readouts() {
 
 const seconds = since => `${Math.max(1, Math.floor((performance.now() - since) / 1000))} s`;
 
+// What is known of the cause. The rover sends a status every second, so the
+// link is only known to be silent some time after that.
+function cause(now) {
+  if (now - heardAt > 1500) return 'Nothing received from the rover';
+  if (decoding && now - decodeAt > STALE_MS) return 'This browser is stuck on a frame';
+  if (now - damagedAt < STALE_MS) return 'Frames arrive damaged';
+  if (now - connectedAt > 1500 && !captureFps) return 'The camera sends no frames';
+  return '';
+}
+
 function show() {
   const now = performance.now();
   const since = Math.max(drawnAt, connectedAt);
   let title = '', detail = '';
   if (connected && now - since > STALE_MS) {
     title = 'No picture';
-    detail = `for ${seconds(since)}`;
+    const why = cause(now);
+    detail = why ? `${why}, ${seconds(since)}` : `for ${seconds(since)}`;
   } else if (connected && drawnAt < connectedAt) {
     title = seen ? 'Reconnecting' : 'Connecting';
   } else if (!connected && seen) {
