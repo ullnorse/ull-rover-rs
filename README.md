@@ -8,7 +8,7 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 | Part | State |
 |---|---|
 | Motors and wheel test | builds, not yet run on the car |
-| Camera | my own Rust driver streams from this ESP32-CAM; its code is not public yet and not integrated here |
+| Camera | streams from this ESP32-CAM with the `camera` branches of [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs/tree/camera) and [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs/tree/camera), to be integrated here |
 | Driving over Wi-Fi | planned |
 
 ## Layout
