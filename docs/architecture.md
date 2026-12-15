@@ -4,8 +4,8 @@ A phone joins the rover's Wi-Fi network, opens a page from the rover and sees
 its camera. Joining a home network instead is an option for development; page
 and protocol are the same.
 
-The page, the protocol and the mock run on a PC. The firmware side is not
-written, and nothing here has run on the board.
+The page, the protocol and the mock run on a PC. The firmware builds and has
+not run on the board yet.
 
 ## Who owns what
 
@@ -19,7 +19,7 @@ written, and nothing here has run on the board.
 |---|---|
 | `crates/rover-link` | page, messages, send window, WebSocket and HTTP parsing; no I/O, no allocation |
 | `crates/rover-drive` | steering math |
-| `firmware` | the application on the ESP32 |
+| `firmware` | the application on the ESP32: `ull-rover`, the camera, and `wheel-test`, the motors |
 | `tools/rover-mock` | the same server on a PC |
 
 ## Data flow
@@ -59,7 +59,8 @@ kinds they do not know.
 | `0x83` set | page | field, value, `-` |
 
 - Sequence numbers count captured frames, so a gap is a skipped frame.
-- `captured` is the device clock when the sensor started the frame.
+- `captured` is the device clock when the firmware found the frame's first
+  bytes, see [Capture time](#capture-time).
 - RSSI 0 and fps 0 mean unknown.
 - Fields: 0 size (0 QVGA, 1 VGA, 2 SVGA, 3 XGA, 4 UXGA), 1 quality (4 to 40,
   lower is finer), 2 mirror, 3 flip, 4 flash (0 or 1). Toggle bits: 0 mirror,
@@ -76,4 +77,81 @@ Order and timing:
 
 The page takes the device clock from the ping with the shortest round trip. Its
 latency figure runs from capture to the end of drawing, and can be off by half
-of that round trip. It does not include the time until the display lights up.
+of that round trip. It does not include the exposure before the capture time,
+nor the time until the display lights up.
+
+## Firmware
+
+| File in `firmware/src` | Job |
+|---|---|
+| `main.rs` | start-up and the log |
+| `camera.rs` | one task that owns the sensor |
+| `network.rs` | the rover's network, or the one at home |
+| `server.rs` | page and video, one task per connection |
+| `listen.rs` | several sockets on port 80 |
+| `turns.rs` | which connection may use the radio next |
+
+The camera interrupt fills one of three frame buffers in PSRAM. A video task
+takes the newest finished frame and copies it into its socket, its only copy on
+the way to the network stack, then gives the buffer back.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Viewers | 2; a third gets `503` and its page keeps trying |
+| Connections | 6, so pages load while two videos run |
+| Getting one message out | 5 s, then the viewer is dropped |
+| Viewer silence | 5 s |
+| JPEG size | 629 KB; a larger frame is dropped and counted in the log |
+
+Each viewer can hold a frame buffer, and the capture needs the third.
+
+The network stack serves its sockets in a fixed order, so a video waits up to
+300 ms before a frame while another connection is getting data out. It does not
+wait for one that made no progress for a second.
+
+### Camera
+
+Viewers post settings; the camera task applies them, so a slow sensor bus holds
+up nobody. All viewers share the settings. If the sensor refuses one, the task
+takes it back, and it restarts the sensor after three seconds without a frame.
+
+### Capture time
+
+The ESP32's camera interface raises no interrupt at the start of a frame, only
+for each 1023 bytes received. The capture time is taken in that interrupt when
+the JPEG start marker is in the block. It is therefore late by the time the
+sensor needs for up to 1023 bytes, plus the interrupt latency.
+
+### Network
+
+The rover is at 192.168.4.1. Its DHCP server names no router and no DNS server,
+which RFC 2131 allows (section 4.3.1, table 3: those options are not required).
+The aim is that the phone keeps mobile data for everything else and shows no
+sign-in page. This is untested on a phone.
+
+In this mode the page shows no signal strength: `esp-radio` does not report it
+for a phone that joined. With `home-wifi` it is the home network's signal at
+the rover.
+
+### Memory
+
+From the linked image, without the board:
+
+| Internal RAM | Bytes |
+|---|---|
+| Code that must run from RAM | 67,140 |
+| Static data without the ring and heap | 45,776 |
+| Camera DMA ring | 32,832 |
+| Heap, two regions | 163,840 |
+| Main stack | 52,456 |
+
+The heap is for Wi-Fi. By `esp-radio`'s defaults that is 10 fixed receive
+buffers and up to 32 receive and 32 send buffers of about 1.6 KB each, at most
+about 118 KB, plus the driver's own state and task stacks. All of them in use
+at once would not fit; the driver then drops packets, and TCP sends them again.
+The log shows the free heap.
+
+PSRAM holds the frame buffers (1.9 MB) and the sockets' buffers (35 KB for each
+connection).

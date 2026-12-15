@@ -8,8 +8,9 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 | Part | State |
 |---|---|
 | Motors and wheel test | builds, not yet run on the car |
-| Camera | streams from this ESP32-CAM with the `camera` branches of [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs/tree/camera) and [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs/tree/camera), to be integrated here |
-| Video page and protocol | run on a PC against the mock rover; the firmware side is next |
+| Camera driver | streams from this ESP32-CAM in the [`ull-esp-rs` example](https://github.com/ullnorse/ull-esp-rs/tree/camera/examples/esp32-cam-stream) |
+| Camera firmware | builds, not yet run on the car |
+| Video page and protocol | run on a PC against the mock rover |
 | Driving over Wi-Fi | planned |
 
 ## Layout
@@ -18,7 +19,8 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 - `crates/rover-link`: the video page, the wire protocol and the rule for which
   frames to send; shared by firmware and mock, tested on the host
 - `tools/rover-mock`: the rover on a PC, with a drawn picture
-- `firmware`: the ESP32 firmware; `src/motors.rs` maps the motors to pins and PWM
+- `firmware`: the ESP32 firmware, two programs: `ull-rover` shows the camera,
+  `wheel-test` turns the wheels; `src/motors.rs` maps the motors to pins and PWM
 - [`docs/architecture.md`](docs/architecture.md): how the parts and the protocol
   fit together
 - [`docs/hardware.md`](docs/hardware.md): pin map, its sources and constraints
@@ -38,11 +40,53 @@ git clone -b camera https://github.com/ullnorse/ull-esp-rs
 cd ull-rover-rs
 ```
 
-## Run the wheel test
+## Run the camera
 
 You need the Xtensa Rust toolchain
 ([`espup`](https://github.com/esp-rs/espup)) and
 [`espflash`](https://github.com/esp-rs/espflash).
+
+```bash
+source ~/export-esp.sh
+cargo run --release
+```
+
+1. Join the Wi-Fi network `ull-rover` with the password `rover-camera`.
+2. Open <http://192.168.4.1/>, with `http://`.
+
+The network has no internet. If the phone offers to leave it, stay. Two phones
+can watch at once. This program holds the motors off.
+
+The default password is public. Choose your own when building:
+
+```bash
+ROVER_AP_SSID=my-rover ROVER_AP_PASSWORD=at-least-8 cargo run --release
+```
+
+The log names the network, the address and the sensor, then every five seconds
+prints a line like this (numbers invented):
+
+```
+captured 25.0 fps, sent 24.8 fps, skipped 1, viewers 1, free 60 KiB + 1900 KiB PSRAM, stack 9000 of 52456
+```
+
+`sent` adds up all viewers, `skipped` counts captured frames that were not sent
+to a viewer, and `stack` is the most the main stack has used, in bytes.
+
+### On the home network
+
+For development the rover can join your network instead. Put `WIFI_SSID` and
+`WIFI_PASSWORD` in `~/.config/ull-esp/device.env`
+([template](https://github.com/ullnorse/ull-esp-rs/blob/camera/device.env.example)):
+
+```bash
+cargo run --release --features home-wifi
+```
+
+The log shows the address. Wi-Fi settings already saved on the board win over
+the file.
+
+## Run the wheel test
 
 Lift the wheels off the table: the motors start five seconds after boot.
 
