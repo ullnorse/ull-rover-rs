@@ -43,6 +43,10 @@ impl core::ops::Deref for Packet {
     }
 }
 
+/// A pong nobody asked for. A receiver ignores it (RFC 6455, section 5.5.3),
+/// so it can go between two messages just to have something on the way.
+pub const FILLER: [u8; 2] = [0x8A, 0];
+
 /// The bytes to write before `jpeg_len` bytes of JPEG.
 #[must_use]
 pub fn frame_head(info: FrameInfo, jpeg_len: usize) -> Packet {

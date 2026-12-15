@@ -63,6 +63,13 @@ impl<const N: usize> SendWindow<N> {
         }
     }
 
+    /// Stops waiting for the frames in flight. For when TCP has delivered
+    /// them and their acknowledgements are held up: the page drops all but
+    /// the newest frame by itself.
+    pub const fn release(&mut self) {
+        self.len = 0;
+    }
+
     #[must_use]
     pub const fn in_flight(&self) -> usize {
         self.len
@@ -133,6 +140,17 @@ mod tests {
         window.ack(5);
         window.ack(5);
         assert_eq!(window.in_flight(), 1);
+    }
+
+    #[test]
+    fn a_release_opens_the_window_and_late_acks_do_not_count() {
+        let mut window = opened();
+        assert!(window.send(5) && window.send(6));
+        window.release();
+        assert!(!window.can_send(6), "the same frame twice");
+        assert!(window.send(7) && window.send(8));
+        window.ack(6);
+        assert_eq!(window.in_flight(), 2);
     }
 
     #[test]

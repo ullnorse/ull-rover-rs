@@ -7,12 +7,16 @@
 //! feeds received bytes to a [`ws::Receiver`] and asks a [`SendWindow`]
 //! whether the newest frame may go out.
 
+mod gap;
 pub mod http;
 pub mod message;
+mod recovery;
 mod window;
 pub mod ws;
 
+pub use gap::{Gap, GapWatch, Moment};
 pub use message::{ClientMessage, FrameInfo, FrameSize, ServerMessage, Setting, Settings, Status};
+pub use recovery::Recovery;
 pub use window::SendWindow;
 
 /// The viewer: one HTML file that loads nothing else.
