@@ -1,0 +1,49 @@
+# ull-rover-rs
+
+Rust firmware for the LAFVIN ESP32-CAM 4WD robot car. `no_std` on `esp-hal` and
+Embassy: no Arduino, no ESP-IDF, no C camera driver.
+
+## Status
+
+| Part | State |
+|---|---|
+| Motor driver and wheel test | builds, not yet run on the car |
+| Camera | works on the ESP32-CAM in [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs), to be integrated here |
+| Driving over Wi-Fi | planned |
+
+## Layout
+
+- `crates/rover-drive`: steering math, no hardware, tested on the host
+- `firmware`: the ESP32 firmware, with the L298N driver in `src/motors.rs`
+- [`docs/hardware.md`](docs/hardware.md): pin map, its sources and constraints
+
+The runtime comes from
+[`ull-esp-platform`](https://crates.io/crates/ull-esp-platform).
+
+## Run the wheel test
+
+You need the Xtensa Rust toolchain
+([`espup`](https://github.com/esp-rs/espup)) and
+[`espflash`](https://github.com/esp-rs/espflash).
+
+Lift the wheels off the table: the motors start five seconds after boot.
+
+```bash
+source ~/export-esp.sh
+cargo run --release
+```
+
+It runs the left side forward and backward, then the right side, then the whole
+car forward, backward, spinning right and spinning left. The serial log names
+each step. If a side turns the wrong way, swap its two motor
+wires at the L298N.
+
+## Test
+
+```bash
+cargo +stable test -p rover-drive --target x86_64-unknown-linux-gnu
+```
+
+## License
+
+MIT
