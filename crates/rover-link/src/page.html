@@ -71,11 +71,11 @@ main {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: var(--gap);
+  gap: 10px;
   width: 100%;
   max-width: 560px;
   margin: 0 auto;
-  padding: 14px 16px max(16px, env(safe-area-inset-bottom));
+  padding: 12px 16px max(14px, env(safe-area-inset-bottom));
 }
 
 /* Landscape: picture at full height, console beside it. */
@@ -86,12 +86,13 @@ main {
     grid-template-columns:
       minmax(0, calc(100dvh * 4 / 3))
       clamp(272px, calc(100vw - var(--side) - 100dvh * 4 / 3), 360px);
+    grid-template-rows: minmax(0, 1fr);
     justify-content: center;
   }
-  .console { gap: 24px; padding-block: 24px; }
+  .console { min-height: 0; gap: 18px; padding-block: 20px; }
 }
 @media (min-aspect-ratio: 1/1) and (max-height: 480px) {
-  .console { gap: 8px; padding-block: 10px max(10px, env(safe-area-inset-bottom)); }
+  .console { gap: 6px; padding: 8px 14px max(8px, env(safe-area-inset-bottom)); }
 }
 
 /* The picture's state, only when it is not live. */
@@ -128,13 +129,18 @@ main {
 @media (min-aspect-ratio: 1/1) {
   .readouts, .readouts.signal { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); row-gap: 6px; }
 }
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .readouts, .readouts.signal { row-gap: 4px; }
+  .readouts dt { font-size: 12px; }
+  .readouts dd { font-size: 19px; }
+}
 @media (min-aspect-ratio: 1/1) and (min-height: 481px) {
-  .readouts { row-gap: 20px; }
+  .readouts { row-gap: 16px; }
   .readouts dd { font-size: 26px; }
 }
 
 /* One column per captured frame, swept like a scope. */
-.strip { position: relative; flex: 1 1 36px; min-height: 28px; max-height: 64px; }
+.strip { position: relative; flex: 1 1 28px; min-height: 22px; max-height: 64px; }
 .strip canvas { position: absolute; left: 0; top: 0; width: calc(100% - 50px); height: 100%; }
 .strip span {
   position: absolute;
@@ -145,50 +151,107 @@ main {
   font-size: 13px;
 }
 
-fieldset { border: 0; padding: 0; min-width: 0; display: grid; gap: var(--gap); }
-fieldset:disabled { opacity: .45; }
-@media (min-aspect-ratio: 1/1) and (min-height: 481px) {
-  .strip { flex: none; height: 96px; max-height: none; }
-  fieldset { margin-top: auto; }
-}
-@media (min-aspect-ratio: 1/1) and (max-height: 480px) { fieldset { gap: 6px; } }
-
-.sizes, .keys { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
-.sizes label, .keys button {
+.tabs, .sizes, .keys { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+.tabs button, .sizes label, .keys button, .pad button, .lamp-key {
   display: grid;
   place-items: center;
-  height: 48px;
   background: var(--key);
   color: var(--ink);
   border: 1px solid var(--edge);
   font: inherit;
   cursor: pointer;
 }
+.tabs button { height: 38px; border-right-width: 0; padding: 0; }
+.tabs button:first-child { border-radius: 8px 0 0 8px; }
+.tabs button:last-child { border-radius: 0 8px 8px 0; border-right-width: 1px; }
+.tabs [aria-selected=true] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--body);
+}
+
+fieldset { border: 0; padding: 0; min-width: 0; }
+fieldset:disabled { opacity: .45; }
+.panel { display: grid; gap: 10px; }
+.panel[hidden] { display: none; }
+@media (min-aspect-ratio: 1/1) and (min-height: 481px) {
+  .strip { flex: none; height: 84px; max-height: none; }
+  .tabs { margin-top: auto; }
+}
 @media (min-aspect-ratio: 1/1) and (max-height: 480px) {
-  .sizes label, .keys button { height: 44px; }
+  .tabs button { height: 34px; }
+  .panel { gap: 6px; }
+}
+
+.sizes label, .keys button { height: 48px; }
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .sizes label, .keys button { height: 42px; }
 }
 .sizes { position: relative; }
 .sizes label { border-right-width: 0; }
 .sizes label:first-of-type { border-radius: 8px 0 0 8px; }
 .sizes label:last-of-type { border-radius: 0 8px 8px 0; border-right-width: 1px; }
 .sizes input { position: absolute; opacity: 0; pointer-events: none; }
-.sizes label:has(:checked), .keys [aria-pressed=true] {
+.sizes label:has(:checked), .keys [aria-pressed=true], .pad [data-active=true] {
   background: var(--ink);
   border-color: var(--ink);
   color: var(--body);
 }
 .keys { gap: 10px; }
 .keys button { border-radius: 8px; padding: 0; }
-.keys #flash[aria-pressed=true] { background: var(--lamp); border-color: var(--lamp); color: #1c1500; }
+.keys #flash[aria-pressed=true], .lamp-key[aria-pressed=true] {
+  background: var(--lamp);
+  border-color: var(--lamp);
+  color: #1c1500;
+}
+
+.pad {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(56px, 74px));
+  grid-template-rows: repeat(3, 52px);
+  justify-content: center;
+  gap: 8px;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.pad button {
+  border-radius: 10px;
+  padding: 0;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.pad .up { grid-area: 1 / 2; }
+.pad .left { grid-area: 2 / 1; }
+.pad .stop { grid-area: 2 / 2; }
+.pad .right { grid-area: 2 / 3; }
+.pad .down { grid-area: 3 / 2; }
+.pad svg, .lamp-key svg { width: 22px; height: 22px; fill: currentColor; pointer-events: none; }
+.lamp-key svg { width: 18px; height: 18px; }
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .pad {
+    grid-template-columns: repeat(3, minmax(54px, 68px));
+    grid-template-rows: repeat(3, 48px);
+    gap: 5px;
+  }
+}
+@media (min-aspect-ratio: 1/1) and (min-height: 481px) {
+  .pad {
+    grid-template-columns: repeat(3, 76px);
+    grid-template-rows: repeat(3, 56px);
+  }
+}
+
 .sizes label:has(:focus-visible), button:focus-visible, input:focus-visible {
   outline: 3px solid #2479d8;
   outline-offset: 2px;
   z-index: 1;
 }
-:disabled, fieldset:disabled label { cursor: default; }
+:disabled, fieldset:disabled label, fieldset:disabled button { cursor: default; }
 
 .slider { display: grid; grid-template-columns: auto 1fr 2ch; align-items: center; gap: 12px; }
+.speed-bar { grid-template-columns: auto 1fr 4ch auto; gap: 10px; }
 .slider output { text-align: right; font-variant-numeric: tabular-nums; }
+.lamp-key { width: 48px; height: 44px; border-radius: 8px; padding: 0; }
 input[type=range] {
   -webkit-appearance: none;
   appearance: none;
@@ -196,6 +259,9 @@ input[type=range] {
   height: 44px;
   background: none;
   cursor: pointer;
+}
+@media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  input[type=range], .lamp-key { height: 38px; }
 }
 input[type=range]::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--edge); }
 input[type=range]::-moz-range-track { height: 4px; border-radius: 2px; background: var(--edge); }
@@ -217,7 +283,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
     <canvas id="picture" width="800" height="600" role="img" aria-label="Camera picture"></canvas>
     <div class="state" id="state" role="status"><b id="title">Connecting</b><span id="detail"></span></div>
   </div>
-  <section class="console" aria-label="Camera">
+  <section class="console" aria-label="Rover">
     <dl class="readouts" id="readouts">
       <div><dt>fps</dt><dd><span id="fps">–</span><small id="capture"></small></dd></div>
       <div><dt>latency</dt><dd><span id="latency">–</span><small>ms</small></dd></div>
@@ -225,23 +291,56 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
       <div><dt>signal</dt><dd><span id="signal">–</span><small>dBm</small></dd></div>
     </dl>
     <div class="strip"><canvas id="strip" role="img" aria-label="Latency of each captured frame"></canvas><span aria-hidden="true">100 ms</span></div>
+    <div class="tabs" role="tablist" aria-label="Console mode">
+      <button type="button" role="tab" id="tab-drive" aria-selected="true" aria-controls="drive-panel">Drive</button>
+      <button type="button" role="tab" id="tab-camera" aria-selected="false" aria-controls="camera-panel">Camera</button>
+    </div>
     <fieldset id="controls" disabled>
-      <div class="sizes" id="sizes" role="radiogroup" aria-label="Picture size">
-        <label title="1"><input type="radio" name="size" value="0">QVGA</label>
-        <label title="2"><input type="radio" name="size" value="1">VGA</label>
-        <label title="3"><input type="radio" name="size" value="2">SVGA</label>
-        <label title="4"><input type="radio" name="size" value="3">XGA</label>
-        <label title="5"><input type="radio" name="size" value="4">UXGA</label>
+      <div class="panel" id="drive-panel" role="tabpanel" aria-labelledby="tab-drive">
+        <div class="pad" id="pad" role="group" aria-label="Drive pad">
+          <button type="button" class="up" id="forward" data-throttle="1" data-turn="0" aria-label="Forward" title="W / Up">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5l7 8h-4.5v6h-5v-6H5z"/></svg>
+          </button>
+          <button type="button" class="left" id="left" data-throttle="0" data-turn="-1" aria-label="Turn left" title="A / Left">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l8-7v4.5h6v5h-6V19z"/></svg>
+          </button>
+          <button type="button" class="stop" id="stop" data-stop="1" aria-label="Stop" title="Space">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+          </button>
+          <button type="button" class="right" id="right" data-throttle="0" data-turn="1" aria-label="Turn right" title="D / Right">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12l-8 7v-4.5H5v-5h6V5z"/></svg>
+          </button>
+          <button type="button" class="down" id="reverse" data-throttle="-1" data-turn="0" aria-label="Reverse" title="S / Down">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19l-7-8h4.5V5h5v6H19z"/></svg>
+          </button>
+        </div>
+        <div class="slider speed-bar">
+          <label for="speed">Speed</label>
+          <input type="range" id="speed" min="30" max="100" value="60">
+          <output id="speed-out" for="speed">60%</output>
+          <button type="button" class="lamp-key" id="flash-drive" aria-pressed="false" aria-label="Flash" title="Flash (L)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L5 13h6l-1 9 9-11h-6z"/></svg>
+          </button>
+        </div>
       </div>
-      <div class="slider">
-        <label for="quality">Compression</label>
-        <input type="range" id="quality" min="4" max="40" value="12">
-        <output id="scale" for="quality">12</output>
-      </div>
-      <div class="keys">
-        <button type="button" id="mirror" aria-pressed="false" title="M">Mirror</button>
-        <button type="button" id="flip" aria-pressed="false" title="F">Flip</button>
-        <button type="button" id="flash" aria-pressed="false" title="L">Flash</button>
+      <div class="panel" id="camera-panel" role="tabpanel" aria-labelledby="tab-camera" hidden>
+        <div class="sizes" id="sizes" role="radiogroup" aria-label="Picture size">
+          <label title="1"><input type="radio" name="size" value="0">QVGA</label>
+          <label title="2"><input type="radio" name="size" value="1">VGA</label>
+          <label title="3"><input type="radio" name="size" value="2">SVGA</label>
+          <label title="4"><input type="radio" name="size" value="3">XGA</label>
+          <label title="5"><input type="radio" name="size" value="4">UXGA</label>
+        </div>
+        <div class="slider">
+          <label for="quality">Compression</label>
+          <input type="range" id="quality" min="4" max="40" value="12">
+          <output id="scale" for="quality">12</output>
+        </div>
+        <div class="keys">
+          <button type="button" id="mirror" aria-pressed="false" title="M">Mirror</button>
+          <button type="button" id="flip" aria-pressed="false" title="F">Flip</button>
+          <button type="button" id="flash" aria-pressed="false" title="L">Flash</button>
+        </div>
       </div>
     </fieldset>
   </section>
@@ -249,8 +348,9 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
 <script>
 'use strict';
 // The other end of crates/rover-link/src/message.rs.
-const FRAME = 1, STATUS = 2, PONG = 3, ACK = 0x81, PING = 0x82, SET = 0x83;
+const FRAME = 1, STATUS = 2, PONG = 3, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84;
 const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
+const DRIVE_REPEAT_MS = 120;
 
 const $ = id => document.getElementById(id);
 const picture = $('picture').getContext('2d', { alpha: false });
@@ -283,6 +383,7 @@ function connect() {
 }
 
 function lose() {
+  stopDrive();
   const old = socket;
   socket = null;
   if (old) old.close();
@@ -541,7 +642,11 @@ function applyStatus(dv) {
   if (settled(SIZE)) radios.forEach(r => { r.checked = Number(r.value) === dv.getUint8(4); });
   if (settled(QUALITY)) showQuality(dv.getUint8(5));
   keys.forEach(([field, key], bit) => {
-    if (settled(field)) key.setAttribute('aria-pressed', String((toggles >> bit & 1) === 1));
+    if (settled(field)) {
+      const pressed = String((toggles >> bit & 1) === 1);
+      key.setAttribute('aria-pressed', pressed);
+      if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', pressed);
+    }
   });
 }
 
@@ -567,15 +672,179 @@ for (const [field, key] of keys) {
   key.addEventListener('click', () => {
     const on = key.getAttribute('aria-pressed') !== 'true';
     key.setAttribute('aria-pressed', String(on));
+    if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', String(on));
     set(field, on ? 1 : 0);
   });
 }
+$('flash-drive').addEventListener('click', () => $('flash').click());
+
+// ---- Mode tabs and driving
+
+let mode = 'drive';
+const heldKeys = new Set();
+const heldPointers = new Map();
+let curThrottle = 0, curTurn = 0, driveTimer = 0;
+const padDirs = [
+  ['forward', 1, 0],
+  ['reverse', -1, 0],
+  ['left', 0, -1],
+  ['right', 0, 1],
+];
+
+function setMode(next) {
+  if (next === mode) return;
+  if (next !== 'drive') stopDrive();
+  mode = next;
+  const isDrive = mode === 'drive';
+  $('tab-drive').setAttribute('aria-selected', String(isDrive));
+  $('tab-camera').setAttribute('aria-selected', String(!isDrive));
+  $('drive-panel').hidden = !isDrive;
+  $('camera-panel').hidden = isDrive;
+}
+
+$('tab-drive').addEventListener('click', () => setMode('drive'));
+$('tab-camera').addEventListener('click', () => setMode('camera'));
+
+function sendDrive(throttle, turn) {
+  const dv = new DataView(new ArrayBuffer(8));
+  dv.setUint8(0, DRIVE);
+  dv.setInt16(4, throttle, true);
+  dv.setInt16(6, turn, true);
+  send(dv.buffer);
+}
+
+function paintPad(dy, dx) {
+  for (const [id, ty, tx] of padDirs) {
+    const on = (ty && ty === dy) || (tx && tx === dx);
+    if (on) $(id).dataset.active = 'true';
+    else delete $(id).dataset.active;
+  }
+}
+
+function syncDrive() {
+  let dy = 0, dx = 0;
+  if (connected && !$('controls').disabled && mode === 'drive') {
+    if (heldKeys.has('up')) dy += 1;
+    if (heldKeys.has('down')) dy -= 1;
+    if (heldKeys.has('right')) dx += 1;
+    if (heldKeys.has('left')) dx -= 1;
+    for (const btn of heldPointers.values()) {
+      dy += Number(btn.dataset.throttle);
+      dx += Number(btn.dataset.turn);
+    }
+    dy = Math.sign(dy);
+    dx = Math.sign(dx);
+  }
+  paintPad(dy, dx);
+  const speed = Number($('speed').value) * 10;
+  const throttle = dy * speed, turn = dx * speed;
+  if (!throttle && !turn) {
+    if (driveTimer) { clearInterval(driveTimer); driveTimer = 0; }
+    if (curThrottle || curTurn) {
+      curThrottle = curTurn = 0;
+      sendDrive(0, 0);
+    }
+    return;
+  }
+  if (throttle !== curThrottle || turn !== curTurn) {
+    curThrottle = throttle;
+    curTurn = turn;
+    sendDrive(curThrottle, curTurn);
+    if (driveTimer) clearInterval(driveTimer);
+    driveTimer = setInterval(() => {
+      if (!connected || mode !== 'drive' || (!curThrottle && !curTurn)) {
+        stopDrive();
+        return;
+      }
+      sendDrive(curThrottle, curTurn);
+    }, DRIVE_REPEAT_MS);
+  }
+}
+
+function stopDrive(force = false) {
+  heldKeys.clear();
+  heldPointers.clear();
+  if (driveTimer) { clearInterval(driveTimer); driveTimer = 0; }
+  const wasDriving = curThrottle !== 0 || curTurn !== 0;
+  curThrottle = curTurn = 0;
+  paintPad(0, 0);
+  if (wasDriving || force) sendDrive(0, 0);
+}
+
+$('pad').addEventListener('contextmenu', e => e.preventDefault());
+
+for (const [id] of padDirs) {
+  const btn = $(id);
+  btn.addEventListener('pointerdown', e => {
+    if (!connected || $('controls').disabled || (e.pointerType === 'mouse' && e.button !== 0)) return;
+    e.preventDefault();
+    try { btn.setPointerCapture(e.pointerId); } catch {}
+    heldPointers.set(e.pointerId, btn);
+    syncDrive();
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    btn.addEventListener(type, e => {
+      if (heldPointers.delete(e.pointerId)) syncDrive();
+    });
+  }
+}
+
+$('stop').addEventListener('pointerdown', e => {
+  if (!connected || $('controls').disabled || (e.pointerType === 'mouse' && e.button !== 0)) return;
+  e.preventDefault();
+  try { $('stop').setPointerCapture(e.pointerId); } catch {}
+  $('stop').dataset.active = 'true';
+  stopDrive(true);
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  $('stop').addEventListener(type, () => { delete $('stop').dataset.active; });
+}
+
+$('speed').addEventListener('input', () => {
+  $('speed-out').textContent = `${$('speed').value}%`;
+  if (curThrottle || curTurn) syncDrive();
+});
+
+const DRIVE_KEYS = {
+  w: 'up', arrowup: 'up',
+  s: 'down', arrowdown: 'down',
+  a: 'left', arrowleft: 'left',
+  d: 'right', arrowright: 'right',
+};
 
 addEventListener('keydown', e => {
-  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
-  const key = { m: $('mirror'), f: $('flip'), l: $('flash') }[e.key.toLowerCase()] || radios[e.key - 1];
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') {
+    if (connected && !$('controls').disabled) {
+      e.preventDefault();
+      if (!e.repeat) stopDrive(true);
+    }
+    return;
+  }
+  const dir = DRIVE_KEYS[k];
+  if (dir && mode === 'drive') {
+    if (connected && !$('controls').disabled) {
+      e.preventDefault();
+      if (!heldKeys.has(dir)) {
+        heldKeys.add(dir);
+        syncDrive();
+      }
+    }
+    return;
+  }
+  if (e.repeat) return;
+  const key = { m: $('mirror'), f: $('flip'), l: $('flash') }[k] || radios[e.key - 1];
   if (key) key.click();
 });
+
+addEventListener('keyup', e => {
+  const dir = DRIVE_KEYS[e.key.toLowerCase()];
+  if (dir && heldKeys.delete(dir)) syncDrive();
+});
+
+addEventListener('blur', () => stopDrive());
+addEventListener('pagehide', () => stopDrive());
 
 sizeStrip();
 connect();
