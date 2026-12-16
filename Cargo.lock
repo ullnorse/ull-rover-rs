@@ -1752,6 +1752,7 @@ name = "rover-mock"
 version = "0.1.0"
 dependencies = [
  "jpeg-encoder",
+ "rover-drive",
  "rover-link",
 ]
 

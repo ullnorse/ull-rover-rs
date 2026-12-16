@@ -15,7 +15,9 @@ mod window;
 pub mod ws;
 
 pub use gap::{Gap, GapWatch, Moment};
-pub use message::{ClientMessage, FrameInfo, FrameSize, ServerMessage, Setting, Settings, Status};
+pub use message::{
+    ClientMessage, DRIVE_MAX, FrameInfo, FrameSize, ServerMessage, Setting, Settings, Status,
+};
 pub use recovery::Recovery;
 pub use window::SendWindow;
 
@@ -32,3 +34,13 @@ pub const STATUS_INTERVAL_MS: u32 = 1000;
 /// The page pings every second. A server drops a client that has sent
 /// nothing for this long.
 pub const CLIENT_SILENCE_MS: u32 = 5000;
+
+/// How often the page repeats a non-zero [`ClientMessage::Drive`] while a
+/// control is held.
+pub const DRIVE_REPEAT_MS: u32 = 120;
+
+/// Longest time the wheels keep turning without a fresh
+/// [`ClientMessage::Drive`].
+pub const DRIVE_DEADMAN_MS: u32 = 500;
+
+const _: () = assert!(DRIVE_REPEAT_MS < DRIVE_DEADMAN_MS);

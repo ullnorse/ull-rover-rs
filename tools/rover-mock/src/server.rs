@@ -72,6 +72,9 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
                         viewer.set(setting);
                         next_status = Instant::now();
                     }
+                    Event::Message(ClientMessage::Drive { throttle, turn }) => {
+                        viewer.drive(throttle, turn);
+                    }
                     Event::Reply(packet) => out.write_all(&packet)?,
                     Event::Close(packet) => return out.write_all(&packet),
                 }

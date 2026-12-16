@@ -227,6 +227,10 @@ mod tests {
         let sent = [
             ClientMessage::Ping { token: 1 },
             ClientMessage::Set(Setting::Mirror(true)),
+            ClientMessage::Drive {
+                throttle: 600,
+                turn: -300,
+            },
             ClientMessage::Ack { seq: 2 },
         ];
         let stream: Vec<u8> = sent.iter().flat_map(|&m| message_frame(m)).collect();

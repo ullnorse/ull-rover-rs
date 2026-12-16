@@ -1,26 +1,86 @@
-//! Captures frames like the sensor: at its own pace, keeping only the newest.
+//! Captures frames like the sensor: at its own pace, keeping only the newest,
+//! and tracks the simulated motor state with the firmware's deadman rule.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use jpeg_encoder::{ColorType, Encoder};
-use rover_link::{FrameInfo, FrameSize, Setting, Settings, Status};
+use rover_drive::Drive;
+use rover_link::{DRIVE_DEADMAN_MS, FrameInfo, FrameSize, Setting, Settings, Status};
 
 use crate::link::sleep_until;
 use crate::picture::Picture;
+
+const DEADMAN: Duration = Duration::from_millis(DRIVE_DEADMAN_MS as u64);
 
 pub struct Frame {
     pub info: FrameInfo,
     pub jpeg: Vec<u8>,
 }
 
+/// Motor ownership and deadman watchdog, matching `firmware/src/drive.rs`.
+#[derive(Default)]
+struct DriveState {
+    active: Option<(usize, Drive, Instant)>,
+}
+
+impl DriveState {
+    fn set(&mut self, viewer: usize, throttle: i16, turn: i16, now: Instant) {
+        let drive = Drive::mix(throttle, turn);
+        if drive == Drive::STOP {
+            if self.active.take().is_some() {
+                println!("viewer {viewer}: drive stopped");
+            }
+            return;
+        }
+        if let Some((owner, _, until)) = self.active
+            && owner != viewer
+            && now < until
+        {
+            return;
+        }
+        let started = self
+            .active
+            .is_none_or(|(owner, _, until)| now >= until || owner != viewer);
+        self.active = Some((viewer, drive, now + DEADMAN));
+        if started {
+            println!(
+                "viewer {viewer}: drive left {}, right {}",
+                drive.left(),
+                drive.right()
+            );
+        }
+    }
+
+    fn release(&mut self, viewer: usize) {
+        if let Some((owner, _, _)) = self.active
+            && owner == viewer
+        {
+            self.active = None;
+            println!("viewer {viewer}: disconnected, drive stopped");
+        }
+    }
+
+    fn current(&mut self, now: Instant) -> Drive {
+        if let Some((owner, _, until)) = self.active
+            && now >= until
+        {
+            self.active = None;
+            println!("viewer {owner}: drive stopped, no command for {DRIVE_DEADMAN_MS} ms");
+        }
+        self.active.map_or(Drive::STOP, |(_, drive, _)| drive)
+    }
+}
+
 #[derive(Default)]
 struct State {
     settings: Settings,
+    drive: DriveState,
     newest: Option<Arc<Frame>>,
     fps_x10: u16,
     viewers: usize,
+    next_viewer: usize,
 }
 
 struct Shared {
@@ -49,43 +109,64 @@ impl Camera {
 
     /// Capture runs while a viewer exists.
     pub fn viewer(&self) -> Viewer<'_> {
-        self.0.state().viewers += 1;
+        let id = {
+            let mut state = self.0.state();
+            let id = state.next_viewer;
+            state.next_viewer = state.next_viewer.wrapping_add(1);
+            state.viewers += 1;
+            id
+        };
         self.0.changed.notify_all();
-        Viewer(&self.0)
+        Viewer {
+            shared: &self.0,
+            id,
+        }
     }
 }
 
-pub struct Viewer<'a>(&'a Shared);
+pub struct Viewer<'a> {
+    shared: &'a Shared,
+    id: usize,
+}
 
 impl Viewer<'_> {
     /// The device clock.
     pub fn now_us(&self) -> u64 {
-        self.0.now_us()
+        self.shared.now_us()
     }
 
     pub fn set(&self, setting: Setting) {
-        self.0.state().settings.apply(setting);
+        self.shared.state().settings.apply(setting);
+    }
+
+    pub fn drive(&self, throttle: i16, turn: i16) {
+        self.shared
+            .state()
+            .drive
+            .set(self.id, throttle, turn, Instant::now());
     }
 
     pub fn status(&self) -> Status {
-        let state = self.0.state();
+        let state = self.shared.state();
         // A slow walk, 8 dB up and down.
-        let walk = (self.0.boot.elapsed().as_secs_f32() / 7.0).sin() * 8.0;
+        let walk = (self.shared.boot.elapsed().as_secs_f32() / 7.0).sin() * 8.0;
         Status {
             capture_fps_x10: state.fps_x10,
-            rssi: self.0.signal.map(|middle| middle + walk as i8),
+            rssi: self.shared.signal.map(|middle| middle + walk as i8),
             settings: state.settings,
         }
     }
 
     pub fn newest(&self) -> Option<Arc<Frame>> {
-        self.0.state().newest.clone()
+        self.shared.state().newest.clone()
     }
 }
 
 impl Drop for Viewer<'_> {
     fn drop(&mut self) {
-        self.0.state().viewers -= 1;
+        let mut state = self.shared.state();
+        state.viewers -= 1;
+        state.drive.release(self.id);
     }
 }
 
@@ -126,12 +207,16 @@ impl Shared {
             due = (due + period).max(Instant::now());
             sleep_until(due);
 
+            let (settings, drive) = {
+                let mut state = self.state();
+                (state.settings, state.drive.current(Instant::now()))
+            };
             seq = seq.wrapping_add(1);
             let info = FrameInfo {
                 seq,
                 captured_us: self.now_us(),
             };
-            let jpeg = encode(&mut picture, &settings, info);
+            let jpeg = encode(&mut picture, &settings, info, drive);
 
             second.1 += 1;
             let elapsed = second.0.elapsed().as_secs_f32();
@@ -145,9 +230,9 @@ impl Shared {
     }
 }
 
-fn encode(picture: &mut Picture, settings: &Settings, info: FrameInfo) -> Vec<u8> {
+fn encode(picture: &mut Picture, settings: &Settings, info: FrameInfo, drive: Drive) -> Vec<u8> {
     let (width, height) = settings.size.dimensions();
-    let rgb = picture.draw(settings, info);
+    let rgb = picture.draw(settings, info, drive);
     // Sensor scale 4..=40 to about 90..=40 of the usual JPEG scale.
     let quality = 95 - u16::from(settings.quality.get()) * 11 / 8;
     let mut jpeg = Vec::new();
@@ -156,4 +241,56 @@ fn encode(picture: &mut Picture, settings: &Settings, info: FrameInfo) -> Vec<u8
         .encode(rgb, width, height, ColorType::Rgb)
         .expect("the buffer fits the size and a Vec takes all of it");
     jpeg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadman_and_multi_viewer_ownership() {
+        let t0 = Instant::now();
+        let mut drive = DriveState::default();
+
+        drive.set(0, 600, 0, t0);
+        assert_eq!(drive.current(t0), Drive::new(600, 600));
+
+        // Another viewer cannot hijack non-zero driving while viewer 0 is live.
+        drive.set(1, -600, 0, t0 + Duration::from_millis(100));
+        assert_eq!(
+            drive.current(t0 + Duration::from_millis(100)),
+            Drive::new(600, 600)
+        );
+
+        // Disconnecting the spectator leaves viewer 0 driving.
+        drive.release(1);
+        assert_eq!(
+            drive.current(t0 + Duration::from_millis(150)),
+            Drive::new(600, 600)
+        );
+
+        // Any viewer sending (0, 0) stops immediately.
+        drive.set(1, 0, 0, t0 + Duration::from_millis(200));
+        assert_eq!(drive.current(t0 + Duration::from_millis(200)), Drive::STOP);
+
+        // Viewer 1 can now take control; deadman stops after DRIVE_DEADMAN_MS.
+        drive.set(1, 0, 600, t0 + Duration::from_millis(250));
+        assert_eq!(
+            drive.current(t0 + Duration::from_millis(250 + u64::from(DRIVE_DEADMAN_MS) - 1)),
+            Drive::new(600, -600)
+        );
+        assert_eq!(
+            drive.current(t0 + Duration::from_millis(250 + u64::from(DRIVE_DEADMAN_MS))),
+            Drive::STOP
+        );
+
+        // Disconnecting the active driver stops immediately.
+        drive.set(2, -500, 0, t0 + Duration::from_millis(900));
+        assert_eq!(
+            drive.current(t0 + Duration::from_millis(950)),
+            Drive::new(-500, -500)
+        );
+        drive.release(2);
+        assert_eq!(drive.current(t0 + Duration::from_millis(950)), Drive::STOP);
+    }
 }

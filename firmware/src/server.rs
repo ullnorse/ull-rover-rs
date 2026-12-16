@@ -287,6 +287,7 @@ impl Connection {
                 log::info!("viewer {} joined", self.index);
                 self.watch = Some(Watch::new(self.camera));
                 let result = self.video().await;
+                crate::drive::release(self.index);
                 if let Some(watch) = self.watch.take() {
                     let now = Instant::now().as_millis();
                     let gap = watch.gaps.so_far(now, self.camera.finished());
@@ -418,6 +419,9 @@ impl Connection {
                                 log::info!("viewer {}: {setting:?}", self.index);
                                 camera.set(setting);
                                 status_at = Instant::now();
+                            }
+                            Event::Message(ClientMessage::Drive { throttle, turn }) => {
+                                crate::drive::set(self.index, throttle, turn);
                             }
                             Event::Reply(packet) => {
                                 self.reply(&packet, Instant::now() + STALLED).await?;

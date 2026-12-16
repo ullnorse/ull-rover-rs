@@ -1,14 +1,13 @@
 #![no_std]
 #![no_main]
-//! Camera firmware: a phone joins the rover's Wi-Fi network and opens its
-//! page, which shows the camera live. The motors are held off.
+//! Rover firmware: a phone joins the rover's Wi-Fi network, opens its page,
+//! sees the camera live and drives the car.
 
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_net::Stack;
 use embassy_time::{Duration, Instant, Timer};
 use esp_alloc::MemoryCapability;
-use esp_hal::gpio::{Level, Output, OutputConfig};
 use static_cell::StaticCell;
 use ull_esp_board_esp32_cam::{Board, BoardError};
 use ull_esp_platform::{restart, runtime};
@@ -17,8 +16,10 @@ use crate::camera::{Camera, Losses};
 use crate::server::Counters;
 
 mod camera;
+mod drive;
 mod heap;
 mod listen;
+mod motors;
 mod network;
 mod server;
 mod turns;
@@ -32,6 +33,8 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(5);
 enum StartError {
     #[error("{0}")]
     Board(#[from] BoardError),
+    #[error("motor PWM frequency")]
+    Motors,
     #[error("cannot spawn the {0} task")]
     Task(&'static str),
     #[cfg(feature = "home-wifi")]
@@ -51,18 +54,20 @@ async fn run(spawner: Spawner) -> Result<(), StartError> {
     runtime::init_default_heap();
     runtime::start(peripherals.TIMG0);
     let board = ull_esp_board_esp32_cam::take_board!(peripherals);
-    // The motor inputs share the SD card's pins. Low is off; left alone they
-    // would follow whatever pulls on them.
-    let off = OutputConfig::default();
-    let _motors_off = [
-        Output::new(board.sd.d2, Level::Low, off),
-        Output::new(board.sd.d3, Level::Low, off),
-        Output::new(board.sd.cmd, Level::Low, off),
-        Output::new(board.sd.clk, Level::Low, off),
-    ];
+    // The motor inputs share the SD card's pins: GPIO12/13 on the left and
+    // GPIO15/14 on the right. Start MCPWM0 stopped at once so none of them
+    // floats while the camera starts.
+    drive::start(
+        spawner,
+        peripherals.MCPWM0,
+        board.sd.d2,
+        board.sd.d3,
+        board.sd.cmd,
+        board.sd.clk,
+    )?;
     let reset = restart::last();
     log::info!(
-        "ull-rover camera, last reset: {:?} {}",
+        "ull-rover, last reset: {:?} {}",
         reset.cause,
         reset.detail().unwrap_or("")
     );

@@ -8,6 +8,10 @@ const PONG: u8 = 0x03;
 const ACK: u8 = 0x81;
 const PING: u8 = 0x82;
 const SET: u8 = 0x83;
+const DRIVE: u8 = 0x84;
+
+/// Full scale of [`ClientMessage::Drive`]: 1000 is 100 %.
+pub const DRIVE_MAX: i16 = 1000;
 
 /// Why a message could not be decoded.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -273,13 +277,18 @@ pub enum ClientMessage {
         token: u32,
     },
     Set(Setting),
+    /// Forward throttle and right turn, each `-DRIVE_MAX..=DRIVE_MAX`.
+    Drive {
+        throttle: i16,
+        turn: i16,
+    },
 }
 
 impl ClientMessage {
     pub const MAX_LEN: usize = 8;
 
-    /// Kind, 3 zero bytes, number; or kind, field, value, zero. The second is
-    /// the length used.
+    /// Kind, 3 zero bytes, number or two `i16`s; or kind, field, value, zero.
+    /// The second is the length used.
     #[must_use]
     pub fn encode(self) -> ([u8; Self::MAX_LEN], usize) {
         let number = |kind, value: u32| {
@@ -292,6 +301,11 @@ impl ClientMessage {
             Self::Set(setting) => {
                 let [field, value] = setting.to_wire();
                 ([SET, field, value, 0, 0, 0, 0, 0], 4)
+            }
+            Self::Drive { throttle, turn } => {
+                let [t0, t1] = throttle.to_le_bytes();
+                let [r0, r1] = turn.to_le_bytes();
+                ([DRIVE, 0, 0, 0, t0, t1, r0, r1], 8)
             }
         }
     }
@@ -308,7 +322,17 @@ impl ClientMessage {
                 token: u32::from_le_bytes([a, b, c, d]),
             }),
             [SET, field, value, _, ..] => Setting::from_wire(field, value).map(Self::Set),
-            [] | [ACK | PING | SET, ..] => Err(DecodeError::Short),
+            [DRIVE, _, _, _, t0, t1, r0, r1, ..] => {
+                let throttle = i16::from_le_bytes([t0, t1]);
+                let turn = i16::from_le_bytes([r0, r1]);
+                let range = -DRIVE_MAX..=DRIVE_MAX;
+                if range.contains(&throttle) && range.contains(&turn) {
+                    Ok(Self::Drive { throttle, turn })
+                } else {
+                    Err(DecodeError::Invalid)
+                }
+            }
+            [] | [ACK | PING | SET | DRIVE, ..] => Err(DecodeError::Short),
             _ => Err(DecodeError::Unknown),
         }
     }
@@ -376,6 +400,21 @@ mod tests {
             ClientMessage::decode(&[0x83, 4, 1, 0]),
             Ok(ClientMessage::Set(Setting::Flash(true)))
         );
+        assert_eq!(
+            ClientMessage::Drive {
+                throttle: 600,
+                turn: -450
+            }
+            .encode(),
+            ([0x84, 0, 0, 0, 0x58, 0x02, 0x3e, 0xfe], 8)
+        );
+        assert_eq!(
+            ClientMessage::decode(&[0x84, 0, 0, 0, 0x58, 0x02, 0x3e, 0xfe]),
+            Ok(ClientMessage::Drive {
+                throttle: 600,
+                turn: -450
+            })
+        );
     }
 
     #[test]
@@ -388,6 +427,18 @@ mod tests {
             ClientMessage::Set(Setting::Mirror(true)),
             ClientMessage::Set(Setting::Flip(false)),
             ClientMessage::Set(Setting::Flash(true)),
+            ClientMessage::Drive {
+                throttle: 0,
+                turn: 0,
+            },
+            ClientMessage::Drive {
+                throttle: DRIVE_MAX,
+                turn: -DRIVE_MAX,
+            },
+            ClientMessage::Drive {
+                throttle: -DRIVE_MAX,
+                turn: DRIVE_MAX,
+            },
         ] {
             let (bytes, len) = message.encode();
             assert_eq!(ClientMessage::decode(&bytes[..len]), Ok(message));
@@ -421,6 +472,10 @@ mod tests {
         for message in [
             ClientMessage::Ack { seq: 1 },
             ClientMessage::Set(Setting::Flip(true)),
+            ClientMessage::Drive {
+                throttle: 600,
+                turn: -600,
+            },
         ] {
             let (bytes, len) = message.encode();
             for cut in 0..len {
@@ -460,6 +515,22 @@ mod tests {
             ClientMessage::decode(&[0x83, 5, 0, 0]),
             Err(DecodeError::Unknown)
         );
+        for (throttle, turn) in [
+            (DRIVE_MAX + 1, 0),
+            (-DRIVE_MAX - 1, 0),
+            (0, DRIVE_MAX + 1),
+            (0, -DRIVE_MAX - 1),
+            (i16::MAX, 0),
+            (0, i16::MIN),
+            (i16::MIN, i16::MAX),
+        ] {
+            let [t0, t1] = throttle.to_le_bytes();
+            let [r0, r1] = turn.to_le_bytes();
+            assert_eq!(
+                ClientMessage::decode(&[0x84, 0, 0, 0, t0, t1, r0, r1]),
+                Err(DecodeError::Invalid)
+            );
+        }
         assert_eq!(
             ClientMessage::decode(&[0x90, 0, 0, 0]),
             Err(DecodeError::Unknown)
