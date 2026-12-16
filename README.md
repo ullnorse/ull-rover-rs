@@ -11,16 +11,18 @@ Embassy: no Arduino, no ESP-IDF, no C camera driver.
 | Camera driver | streams from this ESP32-CAM in the [`ull-esp-rs` example](https://github.com/ullnorse/ull-esp-rs/tree/camera/examples/esp32-cam-stream) |
 | Camera firmware | captures 28 fps at SVGA on the ESP32-CAM; its Wi-Fi speed is not measured yet |
 | Video page and protocol | run against the ESP32-CAM over a serial cable ([measurements](docs/architecture.md#measurements)) and against the mock rover |
-| Driving over Wi-Fi | planned |
+| Driving over Wi-Fi | wired into `ull-rover`, page and mock; not yet run on the car |
 
 ## Layout
 
 - `crates/rover-drive`: steering math, no hardware, tested on the host
 - `crates/rover-link`: the video page, the wire protocol and the rule for which
   frames to send; shared by firmware and mock, tested on the host
-- `tools/rover-mock`: the rover on a PC, with a drawn picture
-- `firmware`: the ESP32 firmware, two programs: `ull-rover` shows the camera,
-  `wheel-test` turns the wheels; `src/motors.rs` maps the motors to pins and PWM
+- `tools/rover-mock`: the rover on a PC, with a drawn picture and live motor
+  gauges
+- `firmware`: the ESP32 firmware, two programs: `ull-rover` shows the camera and
+  drives the car, `wheel-test` turns the wheels; `src/motors.rs` maps the motors
+  to pins and PWM
 - [`docs/architecture.md`](docs/architecture.md): how the parts and the protocol
   fit together
 - [`docs/hardware.md`](docs/hardware.md): pin map, its sources and constraints
@@ -55,7 +57,11 @@ cargo run --release
 2. Open <http://192.168.4.1/>, with `http://`.
 
 The network has no internet. If the phone offers to leave it, stay. Two phones
-can watch at once. This program holds the motors off.
+can watch at once. The page opens on the **Drive** controls (D-pad or `WASD` /
+arrow keys, `Space` to stop, speed slider from 30 % to 100 %, default 60 %);
+**Camera** switches to resolution, compression, mirror, flip and flash. The
+motors start off and stop at once on release, disconnect, or after 0.5 s without
+a command.
 
 The default password is public. Choose your own when building:
 
@@ -122,7 +128,7 @@ Add `-- --kbps 3000 --delay 40` for a slow link: the page then skips frames.
 ## Test
 
 ```bash
-cargo +stable test -p rover-drive -p rover-link --target x86_64-unknown-linux-gnu
+cargo +stable test -p rover-drive -p rover-link -p rover-mock --target x86_64-unknown-linux-gnu
 ```
 
 ## License

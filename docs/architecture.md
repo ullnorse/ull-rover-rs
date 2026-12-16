@@ -1,8 +1,8 @@
 # Architecture
 
-A phone joins the rover's Wi-Fi network, opens a page from the rover and sees
-its camera. Joining a home network instead is an option for development; page
-and protocol are the same.
+A phone joins the rover's Wi-Fi network, opens a page from the rover, sees
+its camera and drives the car. Joining a home network instead is an option for
+development; page and protocol are the same.
 
 The firmware has run on an ESP32-CAM with an iPhone 13 on its Wi-Fi network.
 The video worked but stopped now and then for 1 to 3 s; see
@@ -20,7 +20,7 @@ The video worked but stopped now and then for 1 to 3 s; see
 |---|---|
 | `crates/rover-link` | page, messages, send window, WebSocket and HTTP parsing; no I/O, no allocation |
 | `crates/rover-drive` | steering math |
-| `firmware` | the application on the ESP32: `ull-rover`, the camera, and `wheel-test`, the motors |
+| `firmware` | the application on the ESP32: `ull-rover`, camera and driving, and `wheel-test`, the motors alone |
 | `tools/rover-mock` | the same server on a PC |
 
 ## Data flow
@@ -41,7 +41,7 @@ therefore skips frames, and the latency stays within a few frame transfers.
 An MJPEG response (`multipart/x-mixed-replace`) has no way back: the server
 only sees its TCP buffer, so frames queue there and in the browser, and the
 picture falls behind. Acknowledgements bound what is on the way. The socket
-also carries settings, clock samples and later the drive commands.
+also carries settings, clock samples and the drive commands.
 
 ## Protocol
 
@@ -58,6 +58,7 @@ kinds they do not know.
 | `0x81` acknowledge | page | `- - -`, sequence `u32` |
 | `0x82` ping | page | `- - -`, token `u32` |
 | `0x83` set | page | field, value, `-` |
+| `0x84` drive | page | `- - -`, throttle `i16`, turn `i16` |
 
 - Sequence numbers count captured frames, so a gap is a skipped frame.
 - `captured` is the device clock when the firmware found the frame's first
@@ -68,6 +69,11 @@ kinds they do not know.
 - Fields: 0 size (0 QVGA, 1 VGA, 2 SVGA, 3 XGA, 4 UXGA), 1 quality (4 to 40,
   lower is finer), 2 mirror, 3 flip, 4 flash (0 or 1). Toggle bits: 0 mirror,
   1 flip, 2 flash.
+- `throttle` (forward) and `turn` (to the right) each run from `-1000` to
+  `1000`; values outside that range are rejected. While a drive control is held
+  the page sends `0x84` on change and every 120 ms, then `(0, 0)` at once when
+  it is released, when the page loses focus or hides, when the console switches
+  to the camera controls, or before closing the socket.
 
 Order and timing:
 
@@ -89,8 +95,10 @@ nor the time until the display lights up.
 |---|---|
 | `main.rs` | start-up and the log |
 | `camera.rs` | one task that owns the sensor |
+| `drive.rs` | one task that owns the motors and their deadman timer |
+| `motors.rs` | two `ull-l298n` channels on MCPWM0 |
 | `network.rs` | the rover's network, or the one at home |
-| `server.rs` | page and video, one task per connection |
+| `server.rs` | page, video and drive commands, one task per connection |
 | `listen.rs` | several sockets on port 80 |
 | `turns.rs` | which connection may use the radio next |
 | `heap.rs` | free internal heap, now and at its lowest |
@@ -172,6 +180,31 @@ The OV3660's picture arrives mirrored and upside down on this board, so the task
 inverts both settings for that sensor. The page's Mirror and Flip start from an
 upright picture.
 
+### Driving and deadman safety
+
+`drive::start` configures `MCPWM0` at 2 kHz on GPIO12/13 (left forward/reverse)
+and GPIO15/14 (right forward/reverse) right after board start-up, with all four
+outputs low (`Drive::STOP`) before the camera starts, so none of the shared SD
+pins floats. The motor task keeps `Motors` (and with it the MCPWM timer clock)
+alive for the lifetime of the program.
+
+`rover_drive::Drive::mix(throttle, turn)` turns forward throttle and right turn
+into left and right wheel speeds, scaling both down together if a side would
+exceed full scale (`1000`).
+
+Safety rules in `drive.rs`:
+
+- **Deadman timeout (500 ms)**: the page repeats a held command every 120 ms. If
+  no fresh `0x84` arrives within 500 ms while the wheels are turning, the motor
+  task stops them and logs one warning.
+- **Single active driver**: while one viewer is driving, non-zero commands from
+  another viewer are ignored so two browsers cannot fight over the H-bridge. Any
+  viewer sending `(0, 0)` stops the motors at once.
+- **Disconnect stop**: when a viewer's WebSocket ends, `server.rs` releases that
+  viewer; if it was driving, the motors stop at once.
+- **Quiet log**: only transitions (start, stop, deadman timeout, driver
+  disconnect) are logged, never the 120 ms heartbeats.
+
 ### Capture time
 
 The ESP32's camera interface raises no interrupt at the start of a frame, only
@@ -197,10 +230,10 @@ From the linked image:
 | Internal RAM | Bytes |
 |---|---|
 | Code that must run from RAM | 67,140 |
-| Static data without the ring and heap | 45,760 |
+| Static data without the ring and heap | 47,760 |
 | Camera DMA ring | 32,832 |
 | Heap, two regions | 163,840 |
-| Main stack | 52,472 |
+| Main stack | 50,472 |
 
 The heap is for Wi-Fi. By `esp-radio`'s defaults that is 10 fixed receive
 buffers and up to 32 receive and 32 send buffers of about 1.6 KB each, at most
