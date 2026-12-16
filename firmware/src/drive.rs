@@ -43,10 +43,10 @@ static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 pub fn start(
     spawner: Spawner,
     mcpwm: MCPWM0<'static>,
-    left_forward: GPIO12<'static>,
-    left_reverse: GPIO13<'static>,
-    right_forward: GPIO15<'static>,
-    right_reverse: GPIO14<'static>,
+    left_forward: GPIO14<'static>,
+    left_reverse: GPIO15<'static>,
+    right_forward: GPIO13<'static>,
+    right_reverse: GPIO12<'static>,
 ) -> Result<(), StartError> {
     let mut motors = Motors::new(
         mcpwm,

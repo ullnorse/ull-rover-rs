@@ -9,18 +9,18 @@ like a tank.
 
 | GPIO | L298N channel | Effect when high |
 |---|---|---|
-| 12 | left | forward |
-| 13 | left | backward |
-| 15 | right | forward |
-| 14 | right | backward |
+| 14 | left | forward |
+| 15 | left | backward |
+| 13 | right | forward |
+| 12 | right | backward |
 
-Sources: three Arduino ports of the vendor firmware
+Verified on our car. Three Arduino ports of the vendor firmware
 ([1](https://github.com/haoz20/esp32-robot-software),
 [2](https://github.com/MagicInUse/esp32-robot-car),
 [3](https://github.com/rishimukherjee31/vizcar)) and a
 [MicroPython one](https://github.com/juanmitaboada/ESP32-Camera-4WD-Robot-Car-Kit-MicroPython)
-use the same four pins at 2 kHz. Not yet confirmed on our car with the wheel
-test.
+use the same four pins at 2 kHz (with swapped/inverted channel polarities on
+some kits).
 
 The speed is PWM on these inputs. No GPIO goes to ENA or ENB, so their jumpers
 must stay on the L298N.

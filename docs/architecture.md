@@ -182,8 +182,8 @@ upright picture.
 
 ### Driving and deadman safety
 
-`drive::start` configures `MCPWM0` at 2 kHz on GPIO12/13 (left forward/reverse)
-and GPIO15/14 (right forward/reverse) right after board start-up, with all four
+`drive::start` configures `MCPWM0` at 2 kHz on GPIO14/15 (left forward/reverse)
+and GPIO13/12 (right forward/reverse) right after board start-up, with all four
 outputs low (`Drive::STOP`) before the camera starts, so none of the shared SD
 pins floats. The motor task keeps `Motors` (and with it the MCPWM timer clock)
 alive for the lifetime of the program.

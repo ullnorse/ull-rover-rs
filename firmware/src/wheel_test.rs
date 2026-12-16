@@ -29,10 +29,10 @@ async fn run(_spawner: Spawner) -> Result<(), &'static str> {
     runtime::start(peripherals.TIMG0);
     let mut motors = Motors::new(
         peripherals.MCPWM0,
-        peripherals.GPIO12,
-        peripherals.GPIO13,
-        peripherals.GPIO15,
         peripherals.GPIO14,
+        peripherals.GPIO15,
+        peripherals.GPIO13,
+        peripherals.GPIO12,
     )
     .map_err(|_| "motor PWM frequency")?;
 

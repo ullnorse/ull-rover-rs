@@ -54,16 +54,16 @@ async fn run(spawner: Spawner) -> Result<(), StartError> {
     runtime::init_default_heap();
     runtime::start(peripherals.TIMG0);
     let board = ull_esp_board_esp32_cam::take_board!(peripherals);
-    // The motor inputs share the SD card's pins: GPIO12/13 on the left and
-    // GPIO15/14 on the right. Start MCPWM0 stopped at once so none of them
+    // The motor inputs share the SD card's pins: GPIO14/15 on the left and
+    // GPIO13/12 on the right. Start MCPWM0 stopped at once so none of them
     // floats while the camera starts.
     drive::start(
         spawner,
         peripherals.MCPWM0,
-        board.sd.d2,
-        board.sd.d3,
-        board.sd.cmd,
         board.sd.clk,
+        board.sd.cmd,
+        board.sd.d3,
+        board.sd.d2,
     )?;
     let reset = restart::last();
     log::info!(

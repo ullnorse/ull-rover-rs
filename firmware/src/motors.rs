@@ -31,10 +31,10 @@ impl Motors {
     /// Takes the motor pins and starts stopped.
     pub fn new(
         mcpwm: Pwm,
-        left_forward: GPIO12<'static>,
-        left_reverse: GPIO13<'static>,
-        right_forward: GPIO15<'static>,
-        right_reverse: GPIO14<'static>,
+        left_forward: GPIO14<'static>,
+        left_reverse: GPIO15<'static>,
+        right_forward: GPIO13<'static>,
+        right_reverse: GPIO12<'static>,
     ) -> Result<Self, FrequencyError> {
         const PIN_A: PwmPinConfig<true> = PwmPinConfig::UP_ACTIVE_HIGH;
         const PIN_B: PwmPinConfig<false> = PwmPinConfig::UP_ACTIVE_HIGH;
