@@ -2,27 +2,38 @@
 //! them is `rover-link`'s; here are the sockets, the limits and the waits.
 //!
 //! Every connection has its own task and socket. A task never holds a lock
-//! while it waits for its client, and every such wait has a limit. A video
-//! task holds one frame buffer while it copies the frame into its socket, for
-//! [`STALLED`] at most; with [`VIEWERS`] of them the capture still has a
-//! buffer to fill.
+//! while it waits for its client, and every such wait has a limit. On a
+//! WebSocket, reading and writing run side by side in the same worker task so
+//! drive and stop commands take effect at once even while a JPEG frame is
+//! draining. A video task holds one frame buffer while it copies the frame
+//! into its socket, for [`STALLED`] at most; with [`VIEWERS`] of them the
+//! capture still has a buffer to fill.
 
+extern crate alloc;
+
+use core::cell::RefCell;
 use core::fmt::Write as _;
-use core::future::pending;
+use core::future::{Future as _, pending, poll_fn};
+use core::pin::pin;
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Poll;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either3, select3};
+use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::Stack;
 use embassy_net::raw::{IpProtocol, IpVersion, RawSocket};
-use embassy_net::tcp::{State, TcpSocket};
+use embassy_net::tcp::{State, TcpSocket, TcpWriter};
+use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, TimeoutError, Timer, with_deadline, with_timeout};
+use heapless::Deque;
 use rover_link::http::{self, PageHead, Request};
 use rover_link::ws::{self, Event};
 use rover_link::{
-    CLIENT_SILENCE_MS, ClientMessage, FrameInfo, GapWatch, Moment, PAGE, Recovery,
-    STATUS_INTERVAL_MS, SendWindow, Status, WINDOW,
+    CLIENT_SILENCE_MS, ClientMessage, FrameInfo, GapWatch, Moment, Recovery, STATUS_INTERVAL_MS,
+    SendWindow, Status, WINDOW,
 };
+use static_cell::ConstStaticCell;
 use ull_esp_board_esp32_cam::psram_buffer;
 use ull_esp_platform::camera::FRAMES;
 
@@ -42,23 +53,34 @@ pub const WORKERS: usize = 6;
 /// The workers' sockets and the raw one.
 pub const SOCKETS: usize = WORKERS + 1;
 
-/// Socket buffers are in PSRAM: the CPU copies through them, so they need not
-/// be reachable by DMA, and internal RAM is short.
-const RX_BYTES: usize = 1024;
-const TX_BYTES: usize = 32 * 1024;
+/// Primary workers (`0..PRIMARY_WORKERS`) keep their TCP buffers in internal
+/// SRAM so JPEG copies and smoltcp checksums/retransmits avoid external SPI
+/// PSRAM wait states. [`crate::listen`] hands incoming connections to the
+/// lowest idle worker first, so active viewers take these sockets.
+const PRIMARY_WORKERS: usize = VIEWERS as usize;
+const RX_BYTES: usize = 2048;
+const PRIMARY_TX_BYTES: usize = 24 * 1024;
+/// Overflow HTTP/WebSocket sockets (`PRIMARY_WORKERS..WORKERS`) live in PSRAM.
+const OVERFLOW_TX_BYTES: usize = 32 * 1024;
+
+/// Worker 0's 24 KiB TX buffer lives in static `.bss` (keeping main stack > 20 KiB);
+/// worker 0's 2 KiB RX buffer and worker 1's 24 KiB TX + 2 KiB RX buffers come
+/// from the internal SRAM heap (keeping > 70 KiB free internal heap for Wi-Fi).
+static PRIMARY_0_TX: ConstStaticCell<[u8; PRIMARY_TX_BYTES]> =
+    ConstStaticCell::new([0; PRIMARY_TX_BYTES]);
+
 /// Room that frames and the page leave in the send buffer, so a probe still
 /// fits when nothing gets out. See [`Recovery`].
 const PROBE_BYTES: usize = 512;
 /// Pause between the segments of a probe. Written at once they would go out
 /// as one.
 const PROBE_PAUSE: Duration = Duration::from_millis(2);
-/// How often to look whether the send buffer went down.
-const DRAIN_POLL: Duration = Duration::from_millis(5);
-/// The same while waiting for something else at the same time.
-const IDLE_POLL: Duration = Duration::from_millis(20);
 /// A video takes its next frame once no more than this is left in the send
 /// buffer: enough to keep the link busy, too little to go stale.
 const PIPELINE_BYTES: usize = 6 * 1024;
+/// Minimum interval between `heap::free_internal()` checks inside `observe`,
+/// avoiding critical-section interrupt masking on every TCP wakeup.
+const HEAP_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 /// After an outage, the longest wait for the acknowledgement of frames that
 /// TCP has delivered. The acknowledgements are lost with the rest, and the
@@ -152,6 +174,23 @@ impl From<TimeoutError> for Lost {
     }
 }
 
+fn socket_buffers(index: usize) -> (&'static mut [u8], &'static mut [u8], &'static mut [u8]) {
+    if index == 0 {
+        let rx = alloc::vec![0u8; RX_BYTES].leak();
+        let tx = PRIMARY_0_TX.take();
+        (rx, tx, psram_buffer(http::MAX_HEAD))
+    } else if index < PRIMARY_WORKERS {
+        let internal = alloc::vec![0u8; RX_BYTES + PRIMARY_TX_BYTES].leak();
+        let (rx, tx) = internal.split_at_mut(RX_BYTES);
+        (rx, tx, psram_buffer(http::MAX_HEAD))
+    } else {
+        let (rx, rest) =
+            psram_buffer(RX_BYTES + OVERFLOW_TX_BYTES + http::MAX_HEAD).split_at_mut(RX_BYTES);
+        let (tx, request) = rest.split_at_mut(OVERFLOW_TX_BYTES);
+        (rx, tx, request)
+    }
+}
+
 /// Starts the workers.
 pub fn start(
     spawner: Spawner,
@@ -172,16 +211,13 @@ pub fn start(
     ));
     // Sockets are created here, in the order of their index: see `listen`.
     for index in 0..WORKERS {
-        let (rx, rest) = psram_buffer(RX_BYTES + TX_BYTES + http::MAX_HEAD).split_at_mut(RX_BYTES);
-        let (tx, request) = rest.split_at_mut(TX_BYTES);
+        let (rx, tx, request) = socket_buffers(index);
         let mut socket = TcpSocket::new(stack, rx, tx);
         socket.set_nagle_enabled(false);
         let connection = Connection {
             socket,
             index,
             camera,
-            recovery: Recovery::default(),
-            watch: None,
         };
         spawner.spawn(worker(connection, request).map_err(|_| StartError::Task("http"))?);
     }
@@ -203,16 +239,12 @@ struct Connection {
     socket: TcpSocket<'static>,
     index: usize,
     camera: &'static Camera,
-    recovery: Recovery,
-    /// While it is a video.
-    watch: Option<Watch>,
 }
 
 /// Follows one viewer, for the log.
 struct Watch {
     gaps: GapWatch,
     heard: Instant,
-    unread: usize,
     /// Since when the viewer has every frame sent to it, some of them not
     /// acknowledged.
     unacknowledged: Option<Instant>,
@@ -221,6 +253,8 @@ struct Watch {
     /// When the window was last opened without an acknowledgement.
     released: Instant,
     logged: Option<Instant>,
+    heap_at: Instant,
+    heap_free: usize,
 }
 
 impl Watch {
@@ -229,22 +263,27 @@ impl Watch {
         Self {
             gaps: GapWatch::new(now.as_millis(), camera.finished()),
             heard: now,
-            unread: 0,
             unacknowledged: None,
             cut: false,
             released: now,
             logged: None,
+            heap_at: now,
+            heap_free: crate::heap::free_internal(),
         }
     }
 
-    /// `unread` bytes are there to read. What arrived before an outage may be
-    /// read after it and is no news then.
-    fn received(&mut self, now: Instant, unread: usize) {
-        if unread > self.unread {
-            self.heard = now;
-            self.cut = false;
+    fn sampled_heap_free(&mut self, now: Instant) -> usize {
+        if now >= self.heap_at + HEAP_SAMPLE_INTERVAL {
+            self.heap_at = now;
+            self.heap_free = crate::heap::free_internal();
         }
-        self.unread = unread;
+        self.heap_free
+    }
+
+    /// The viewer sent new bytes.
+    fn heard_now(&mut self, now: Instant) {
+        self.heard = now;
+        self.cut = false;
     }
 
     /// The viewer has a new picture.
@@ -261,6 +300,70 @@ impl Watch {
     }
 }
 
+/// Outbound progress and video gap tracking for one connection.
+struct Track {
+    recovery: Recovery,
+    watch: Option<Watch>,
+}
+
+impl Track {
+    fn new(watch: Option<Watch>) -> Self {
+        Self {
+            recovery: Recovery::default(),
+            watch,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, queued: usize) -> bool {
+        let now_ms = now.as_millis();
+        let progress = self.recovery.observe(now_ms, queued);
+        let stuck_ms = self.recovery.stuck_ms(now_ms);
+        if let Some(watch) = &mut self.watch {
+            watch.cut |= stuck_ms >= Recovery::WAIT_MS;
+            let heap_free = watch.sampled_heap_free(now);
+            let unread_ms = watch
+                .unacknowledged
+                .map_or(0, |since| now.saturating_duration_since(since).as_millis());
+            let silent_ms = now.saturating_duration_since(watch.heard).as_millis();
+            watch.gaps.observe(&Moment {
+                queued,
+                stuck_ms,
+                unread_ms,
+                silent_ms,
+                heap_free,
+            });
+        }
+        progress
+    }
+
+    fn record_moment(&mut self, now: Instant) {
+        let stuck_ms = self.recovery.stuck_ms(now.as_millis());
+        if let Some(watch) = &mut self.watch {
+            let heap_free = watch.sampled_heap_free(now);
+            let unread_ms = watch
+                .unacknowledged
+                .map_or(0, |since| now.saturating_duration_since(since).as_millis());
+            let silent_ms = now.saturating_duration_since(watch.heard).as_millis();
+            watch.gaps.observe(&Moment {
+                queued: 0,
+                stuck_ms,
+                unread_ms,
+                silent_ms,
+                heap_free,
+            });
+        }
+    }
+}
+
+/// Shared state between `rx_loop` and `tx_loop` within one WebSocket worker task.
+struct VideoControl {
+    window: SendWindow<WINDOW>,
+    pongs: Deque<(u32, u64), 4>,
+    ws_reply: Option<ws::Packet>,
+    closing: Option<ws::Packet>,
+    status_at: Instant,
+}
+
 impl Connection {
     /// Answers one request. `Ok` means the connection can be closed in order.
     async fn serve(&mut self, buffer: &mut [u8]) -> Result<(), Lost> {
@@ -269,26 +372,39 @@ impl Connection {
         };
         let end = Instant::now() + PAGE_WAIT;
         match request {
-            Request::Page => {
-                let mut head = heapless::String::<192>::new();
-                let _ = write!(head, "{PageHead}");
+            Request::Page { gzip } => {
+                let page = PageHead { gzip };
+                let mut head = heapless::String::<224>::new();
+                let _ = write!(head, "{page}");
                 let sending = Sending::new(self.index);
-                self.send(&sending, head.as_bytes(), end).await?;
-                self.send(&sending, PAGE.as_bytes(), end).await?;
-                self.drain(&sending, 0, end).await
+                let track = RefCell::new(Track::new(None));
+                let (_, mut tx) = self.socket.split();
+                send(&mut tx, &track, &sending, head.as_bytes(), end).await?;
+                send(&mut tx, &track, &sending, page.body(), end).await?;
+                drain(&mut tx, &track, &sending, 0, end).await
             }
-            Request::Refuse(response) => self.reply(response.as_bytes(), end).await,
+            Request::Refuse(response) => {
+                let track = RefCell::new(Track::new(None));
+                let (_, mut tx) = self.socket.split();
+                reply(&mut tx, &track, response.as_bytes(), end).await
+            }
             Request::Upgrade(response) => {
                 let Some(_seat) = Seat::take() else {
                     log::info!("viewer refused, {VIEWERS} are watching");
-                    return self.reply(BUSY.as_bytes(), end).await;
+                    let track = RefCell::new(Track::new(None));
+                    let (_, mut tx) = self.socket.split();
+                    return reply(&mut tx, &track, BUSY.as_bytes(), end).await;
                 };
-                self.reply(response.as_bytes(), end).await?;
+                {
+                    let track = RefCell::new(Track::new(None));
+                    let (_, mut tx) = self.socket.split();
+                    reply(&mut tx, &track, response.as_bytes(), end).await?;
+                }
                 log::info!("viewer {} joined", self.index);
-                self.watch = Some(Watch::new(self.camera));
-                let result = self.video().await;
+                let track = RefCell::new(Track::new(Some(Watch::new(self.camera))));
+                let result = self.video(&track).await;
                 crate::drive::release(self.index);
-                if let Some(watch) = self.watch.take() {
+                if let Some(watch) = track.into_inner().watch {
                     let now = Instant::now().as_millis();
                     let gap = watch.gaps.so_far(now, self.camera.finished());
                     if gap.is_long() {
@@ -324,250 +440,227 @@ impl Connection {
         Ok(None)
     }
 
-    /// Runs a WebSocket until the viewer closes it.
-    async fn video(&mut self) -> Result<(), Lost> {
+    /// Runs a WebSocket with concurrent RX and TX loops until the viewer closes
+    /// it or the link fails.
+    async fn video(&mut self, track: &RefCell<Track>) -> Result<(), Lost> {
         let camera = self.camera;
-        let mut receiver = ws::Receiver::new();
-        let mut window = SendWindow::<WINDOW>::new();
-        let mut last_sent: Option<u32> = None;
-        let mut heard = Instant::now();
-        let mut status_at = heard;
-        // Since when the next frame could go out.
-        let mut ready: Option<Instant> = None;
-        loop {
-            // Checked here, not left to the timer below: that one is never
-            // ready at once, so on a slow link, where a newer frame always
-            // is, it would never get its turn.
-            let now = Instant::now();
-            if now >= heard + SILENCE && !self.socket.can_recv() {
-                return Err(Lost::Silent);
-            }
-            if now >= status_at {
-                let status = ws::status(Status {
-                    capture_fps_x10: camera.fps_x10(),
-                    rssi: crate::network::signal(),
-                    settings: camera.settings(),
-                });
-                self.reply(&status, now + STALLED).await?;
-                status_at = now + STATUS_INTERVAL;
-            }
-            self.observe();
-            self.probe().await?;
-            if let Some(watch) = &mut self.watch
-                && window.in_flight() > 0
-                && self.socket.send_queue() == 0
-            {
-                let since = *watch.unacknowledged.get_or_insert(now);
-                // Only after an outage: otherwise the page is slow or
-                // suspended, and the window is there to wait for it.
-                if watch.cut && now >= since.max(watch.released) + ACK_WAIT {
-                    window.release();
-                    watch.released = now;
-                }
-            }
+        let index = self.index;
+        let (mut rx, mut tx) = self.socket.split();
+        let control = RefCell::new(VideoControl {
+            window: SendWindow::<WINDOW>::new(),
+            pongs: Deque::new(),
+            ws_reply: None,
+            closing: None,
+            status_at: Instant::now(),
+        });
+        let wake_tx: Signal<NoopRawMutex, ()> = Signal::new();
 
-            let may_send = window.can_send(last_sent.map_or(0, |seq| seq.wrapping_add(1)));
-            let since = *ready.get_or_insert(now);
-            if !may_send {
-                ready = None;
-            }
-            let index = self.index;
-            let frame = async {
-                if !may_send {
-                    pending::<()>().await;
+        let rx_loop = async {
+            let mut receiver = ws::Receiver::new();
+            loop {
+                let read = with_timeout(SILENCE, rx.read(receiver.space()))
+                    .await
+                    .map_err(|_| Lost::Silent)?;
+                let count = read?;
+                if count == 0 {
+                    return Ok(());
                 }
-                // Only then is the frame taken, so it is the newest.
-                turns::wait(index, since).await;
-                camera.frame(last_sent).await
-            };
-            let mut wake = status_at.min(heard + SILENCE);
-            if self.socket.send_queue() > 0 || window.in_flight() > 0 {
-                wake = wake.min(Instant::now() + IDLE_POLL);
-            }
-            // In this order: everything the viewer said comes before the
-            // next frame.
-            match select3(self.socket.read(receiver.space()), Timer::at(wake), frame).await {
-                Either3::First(read) => {
-                    let count = read?;
-                    if count == 0 {
-                        return Ok(());
+                let now = Instant::now();
+                {
+                    let mut t = track.borrow_mut();
+                    t.record_moment(now);
+                    if let Some(watch) = &mut t.watch {
+                        watch.heard_now(now);
                     }
-                    heard = Instant::now();
-                    if let Some(watch) = &mut self.watch {
-                        let unread = self.socket.recv_queue();
-                        watch.received(heard, count + unread);
-                        watch.unread = unread;
-                    }
-                    receiver.advance(count);
-                    while let Some(event) = receiver.next().map_err(Lost::Protocol)? {
-                        match event {
-                            Event::Message(ClientMessage::Ping { token }) => {
-                                let pong = ws::pong(token, Instant::now().as_micros());
-                                self.reply(&pong, Instant::now() + STALLED).await?;
-                                window.open();
+                }
+                receiver.advance(count);
+                let mut notify_tx = false;
+                while let Some(event) = receiver.next().map_err(Lost::Protocol)? {
+                    match event {
+                        Event::Message(ClientMessage::Ping { token }) => {
+                            let arrived_us = Instant::now().as_micros();
+                            let mut c = control.borrow_mut();
+                            if c.pongs.is_full() {
+                                let _ = c.pongs.pop_front();
                             }
-                            Event::Message(ClientMessage::Ack { seq }) => {
-                                let before = window.in_flight();
-                                window.ack(seq);
-                                if window.in_flight() < before
-                                    && let Some(watch) = &mut self.watch
-                                {
-                                    watch.shown(self.index, camera);
+                            let _ = c.pongs.push_back((token, arrived_us));
+                            c.window.open();
+                            notify_tx = true;
+                        }
+                        Event::Message(ClientMessage::Ack { seq }) => {
+                            let acknowledged = {
+                                let mut c = control.borrow_mut();
+                                let before = c.window.in_flight();
+                                c.window.ack(seq);
+                                c.window.in_flight() < before
+                            };
+                            if acknowledged {
+                                let now = Instant::now();
+                                let mut t = track.borrow_mut();
+                                t.record_moment(now);
+                                if let Some(watch) = &mut t.watch {
+                                    watch.shown(index, camera);
                                 }
+                                notify_tx = true;
                             }
-                            Event::Message(ClientMessage::Set(setting)) => {
-                                log::info!("viewer {}: {setting:?}", self.index);
-                                camera.set(setting);
-                                status_at = Instant::now();
-                            }
-                            Event::Message(ClientMessage::Drive { throttle, turn }) => {
-                                crate::drive::set(self.index, throttle, turn);
-                            }
-                            Event::Reply(packet) => {
-                                self.reply(&packet, Instant::now() + STALLED).await?;
-                            }
-                            Event::Close(packet) => {
-                                return self.reply(&packet, Instant::now() + STALLED).await;
-                            }
+                        }
+                        Event::Message(ClientMessage::Set(setting)) => {
+                            log::info!("viewer {index}: {setting:?}");
+                            camera.set(setting);
+                            control.borrow_mut().status_at = Instant::now();
+                            notify_tx = true;
+                        }
+                        Event::Message(ClientMessage::Drive { throttle, turn }) => {
+                            crate::drive::set(index, throttle, turn);
+                        }
+                        Event::Reply(packet) => {
+                            control.borrow_mut().ws_reply = Some(packet);
+                            notify_tx = true;
+                        }
+                        Event::Close(packet) => {
+                            control.borrow_mut().closing = Some(packet);
+                            wake_tx.signal(());
+                            return pending().await;
                         }
                     }
                 }
-                Either3::Second(()) => {}
-                Either3::Third(frame) => {
-                    let seq = frame.sequence;
-                    if !window.send(seq) {
+                if notify_tx {
+                    wake_tx.signal(());
+                }
+            }
+        };
+
+        let tx_loop = async {
+            let mut last_sent: Option<u32> = None;
+            let mut ready: Option<Instant> = None;
+            loop {
+                wake_tx.reset();
+
+                // Control frames go out first, always between complete messages.
+                loop {
+                    let close = control.borrow_mut().closing.take();
+                    if let Some(packet) = close {
+                        return reply(&mut tx, track, &packet, Instant::now() + STALLED).await;
+                    }
+                    let ws_reply = control.borrow_mut().ws_reply.take();
+                    if let Some(packet) = ws_reply {
+                        reply(&mut tx, track, &packet, Instant::now() + STALLED).await?;
                         continue;
                     }
-                    let end = Instant::now() + STALLED;
-                    let info = FrameInfo {
-                        seq,
-                        captured_us: frame.started.as_micros(),
-                    };
-                    let sending = Sending::new(self.index);
-                    let head = ws::frame_head(info, frame.len());
-                    self.send(&sending, &head, end).await?;
-                    // Straight from the capture's buffer into the socket's.
-                    self.send(&sending, &frame, end).await?;
-                    drop(frame);
-                    self.drain(&sending, PIPELINE_BYTES, end).await?;
+                    let pong = control.borrow_mut().pongs.pop_front();
+                    if let Some((token, device_us)) = pong {
+                        let packet = ws::pong(token, device_us);
+                        reply(&mut tx, track, &packet, Instant::now() + STALLED).await?;
+                        continue;
+                    }
+                    break;
+                }
 
-                    SENT.fetch_add(1, Ordering::Relaxed);
-                    let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last) - 1);
-                    SKIPPED.fetch_add(skipped, Ordering::Relaxed);
-                    last_sent = Some(seq);
+                let now = Instant::now();
+                let status_due = now >= control.borrow().status_at;
+                if status_due {
+                    control.borrow_mut().status_at = now + STATUS_INTERVAL;
+                    let status = ws::status(Status {
+                        capture_fps_x10: camera.fps_x10(),
+                        rssi: crate::network::signal(),
+                        settings: camera.settings(),
+                    });
+                    reply(&mut tx, track, &status, now + STALLED).await?;
+                }
+
+                observe(&mut tx, track);
+                probe(&mut tx, track).await?;
+
+                let now = Instant::now();
+                let queued = tx.send_queue();
+                let mut wake = control.borrow().status_at;
+                if queued > 0 {
+                    if let Some(ms) = track.borrow().recovery.next_probe_ms() {
+                        wake = wake.min(Instant::from_millis(ms));
+                    }
+                } else if control.borrow().window.in_flight() > 0 {
+                    let release_now = {
+                        let mut t = track.borrow_mut();
+                        if let Some(watch) = &mut t.watch {
+                            let since = *watch.unacknowledged.get_or_insert(now);
+                            if watch.cut {
+                                let release_at = since.max(watch.released) + ACK_WAIT;
+                                if now >= release_at {
+                                    watch.released = now;
+                                    true
+                                } else {
+                                    wake = wake.min(release_at);
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if release_now {
+                        control.borrow_mut().window.release();
+                    }
+                }
+
+                let next_seq = last_sent.map_or(0, |seq| seq.wrapping_add(1));
+                let may_send = control.borrow().window.can_send(next_seq);
+                let since = *ready.get_or_insert(now);
+                if !may_send {
                     ready = None;
                 }
-            }
-        }
-    }
 
-    /// Looks at the socket: what it got out since the last time, and for a
-    /// video what tells the causes of a gap apart. Returns whether the other
-    /// end confirmed data.
-    fn observe(&mut self) -> bool {
-        let now = Instant::now();
-        let queued = self.socket.send_queue();
-        let progress = self.recovery.observe(now.as_millis(), queued);
-        if let Some(watch) = &mut self.watch {
-            watch.received(now, self.socket.recv_queue());
-            watch.cut |= self.recovery.stuck_ms(now.as_millis()) >= Recovery::WAIT_MS;
-            watch.gaps.observe(&Moment {
-                queued,
-                stuck_ms: self.recovery.stuck_ms(now.as_millis()),
-                unread_ms: watch
-                    .unacknowledged
-                    .map_or(0, |since| now.saturating_duration_since(since).as_millis()),
-                silent_ms: now.saturating_duration_since(watch.heard).as_millis(),
-                heap_free: crate::heap::free_internal(),
-            });
-        }
-        progress
-    }
+                let flushed = async {
+                    if queued == 0 {
+                        pending::<Result<(), Lost>>().await
+                    } else {
+                        wait_drained(&mut tx, 0).await
+                    }
+                };
+                let frame = async {
+                    if !may_send {
+                        pending::<()>().await;
+                    }
+                    // Only then is the frame taken, so it is the newest.
+                    turns::wait(index, since).await;
+                    camera.frame(last_sent).await
+                };
 
-    /// Writes what fits, at least a byte.
-    async fn write(&mut self, bytes: &[u8]) -> Result<usize, Lost> {
-        let count = self.socket.write(bytes).await?;
-        self.recovery.wrote(Instant::now().as_millis(), count);
-        Ok(count)
-    }
+                match select4(wake_tx.wait(), Timer::at(wake), flushed, frame).await {
+                    Either4::First(()) | Either4::Second(()) => {}
+                    Either4::Third(res) => res?,
+                    Either4::Fourth(frame) => {
+                        let seq = frame.sequence;
+                        if !control.borrow_mut().window.send(seq) {
+                            continue;
+                        }
+                        let end = Instant::now() + STALLED;
+                        let info = FrameInfo {
+                            seq,
+                            captured_us: frame.started.as_micros(),
+                        };
+                        let sending = Sending::new(index);
+                        let head = ws::frame_head(info, frame.len());
+                        send(&mut tx, track, &sending, &head, end).await?;
+                        // Straight from the capture's buffer into the socket's.
+                        send(&mut tx, track, &sending, &frame, end).await?;
+                        drop(frame);
+                        drain(&mut tx, track, &sending, PIPELINE_BYTES, end).await?;
 
-    /// Writes something short, for which no video needs to wait.
-    async fn reply(&mut self, bytes: &[u8], end: Instant) -> Result<(), Lost> {
-        with_deadline(end, async {
-            let mut rest = bytes;
-            while !rest.is_empty() {
-                let count = self.write(rest).await?;
-                rest = &rest[count..];
-            }
-            Ok(())
-        })
-        .await?
-    }
-
-    /// Writes `bytes` to the send buffer, all but [`PROBE_BYTES`] of it.
-    async fn send(&mut self, sending: &Sending, bytes: &[u8], end: Instant) -> Result<(), Lost> {
-        let mut rest = bytes;
-        while !rest.is_empty() {
-            if self.observe() {
-                sending.progress();
-            }
-            let room = (TX_BYTES - PROBE_BYTES).saturating_sub(self.socket.send_queue());
-            if room > 0 {
-                let count = self.write(&rest[..room.min(rest.len())]).await?;
-                sending.progress();
-                rest = &rest[count..];
-                continue;
-            }
-            if self.recovery.probe(Instant::now().as_millis()) {
-                for _ in 0..Recovery::PROBES.min(rest.len()) {
-                    if self.socket.can_send() {
-                        self.write(&rest[..1]).await?;
-                        rest = &rest[1..];
-                        Timer::after(PROBE_PAUSE).await;
+                        SENT.fetch_add(1, Ordering::Relaxed);
+                        let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last) - 1);
+                        SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+                        last_sent = Some(seq);
+                        ready = None;
                     }
                 }
             }
-            self.still_sending(end)?;
-            Timer::after(DRAIN_POLL).await;
-        }
-        Ok(())
-    }
+        };
 
-    /// Waits until at most `left` bytes are in the send buffer.
-    async fn drain(&mut self, sending: &Sending, left: usize, end: Instant) -> Result<(), Lost> {
-        while self.socket.send_queue() > left {
-            self.still_sending(end)?;
-            Timer::after(DRAIN_POLL).await;
-            if self.observe() {
-                sending.progress();
-            }
-            self.probe().await?;
+        match select(rx_loop, tx_loop).await {
+            Either::First(result) | Either::Second(result) => result,
         }
-        Ok(())
-    }
-
-    fn still_sending(&self, end: Instant) -> Result<(), Lost> {
-        if !self.socket.may_send() {
-            return Err(Lost::Reset);
-        }
-        if Instant::now() >= end {
-            return Err(Lost::Stalled);
-        }
-        Ok(())
-    }
-
-    /// Between two messages of a video: sends a few bytes that mean nothing
-    /// when the ones before do not arrive.
-    async fn probe(&mut self) -> Result<(), Lost> {
-        if self.watch.is_some() && self.recovery.probe(Instant::now().as_millis()) {
-            for _ in 0..Recovery::PROBES {
-                if self.socket.send_capacity() - self.socket.send_queue() >= ws::FILLER.len() {
-                    self.write(&ws::FILLER).await?;
-                    Timer::after(PROBE_PAUSE).await;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Closes after everything was delivered, then waits for the client to
@@ -584,13 +677,182 @@ impl Connection {
 
     /// Ends what is left of the connection, so the socket can listen again.
     async fn reset(&mut self) {
-        self.recovery = Recovery::default();
         // After an orderly close a reset would be noise.
         if !matches!(self.socket.state(), State::Closed | State::TimeWait) {
             self.socket.abort();
             let _ = with_timeout(RESET_WAIT, self.socket.flush()).await;
         }
     }
+}
+
+fn observe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> bool {
+    track.borrow_mut().observe(Instant::now(), tx.send_queue())
+}
+
+/// Writes what fits, at least a byte.
+async fn write(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    bytes: &[u8],
+) -> Result<usize, Lost> {
+    let count = tx.write(bytes).await?;
+    track
+        .borrow_mut()
+        .recovery
+        .wrote(Instant::now().as_millis(), count);
+    Ok(count)
+}
+
+/// Writes something short, for which no video needs to wait.
+async fn reply(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    bytes: &[u8],
+    end: Instant,
+) -> Result<(), Lost> {
+    with_deadline(end, async {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let count = write(tx, track, rest).await?;
+            rest = &rest[count..];
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Waits on `smoltcp`'s `tx_waker` until at most `left` bytes remain in `tx`.
+async fn wait_drained(tx: &mut TcpWriter<'_>, left: usize) -> Result<(), Lost> {
+    poll_fn(|cx| {
+        if tx.send_queue() <= left {
+            return Poll::Ready(Ok(()));
+        }
+        let outcome = {
+            let mut flush = pin!(tx.flush());
+            flush.as_mut().poll(cx)
+        };
+        match outcome {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                if tx.send_queue() > left {
+                    Poll::Ready(Err(Lost::Reset))
+                } else {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(Lost::from(err))),
+        }
+    })
+    .await
+}
+
+/// Waits until `tx.send_queue() <= left`, the next 100 ms recovery probe is
+/// due, or `end` expires.
+async fn wait_until_drained_or_due(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    left: usize,
+    end: Instant,
+) -> Result<(), Lost> {
+    let now = Instant::now();
+    if now >= end {
+        return Err(Lost::Stalled);
+    }
+    let wake = match track.borrow().recovery.next_probe_ms() {
+        Some(ms) => end.min(Instant::from_millis(ms)),
+        None => end,
+    };
+    match select(wait_drained(tx, left), Timer::at(wake)).await {
+        Either::First(res) => res,
+        Either::Second(()) => {
+            if Instant::now() >= end {
+                Err(Lost::Stalled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to the send buffer, leaving [`PROBE_BYTES`] free for probes.
+async fn send(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    sending: &Sending,
+    bytes: &[u8],
+    end: Instant,
+) -> Result<(), Lost> {
+    let limit = tx.send_capacity().saturating_sub(PROBE_BYTES);
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        if observe(tx, track) {
+            sending.progress();
+        }
+        let room = limit.saturating_sub(tx.send_queue());
+        if room > 0 {
+            let count = write(tx, track, &rest[..room.min(rest.len())]).await?;
+            sending.progress();
+            rest = &rest[count..];
+            continue;
+        }
+        let probe_due = track.borrow_mut().recovery.probe(Instant::now().as_millis());
+        if probe_due {
+            for _ in 0..Recovery::PROBES.min(rest.len()) {
+                if tx.send_queue() < tx.send_capacity() {
+                    let count = write(tx, track, &rest[..1]).await?;
+                    rest = &rest[count..];
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    Timer::after(PROBE_PAUSE).await;
+                }
+            }
+        }
+        wait_until_drained_or_due(tx, track, limit.saturating_sub(1), end).await?;
+    }
+    Ok(())
+}
+
+/// Waits until at most `left` bytes are in the send buffer.
+async fn drain(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    sending: &Sending,
+    left: usize,
+    end: Instant,
+) -> Result<(), Lost> {
+    while tx.send_queue() > left {
+        if observe(tx, track) {
+            sending.progress();
+        }
+        probe(tx, track).await?;
+        if tx.send_queue() <= left {
+            break;
+        }
+        wait_until_drained_or_due(tx, track, left, end).await?;
+    }
+    if observe(tx, track) {
+        sending.progress();
+    }
+    Ok(())
+}
+
+/// Between two messages of a video: sends a few bytes that mean nothing when
+/// the ones before do not arrive.
+async fn probe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> Result<(), Lost> {
+    let should_probe = {
+        let mut t = track.borrow_mut();
+        t.watch.is_some() && t.recovery.probe(Instant::now().as_millis())
+    };
+    if should_probe {
+        for _ in 0..Recovery::PROBES {
+            if tx.send_capacity() - tx.send_queue() >= ws::FILLER.len() {
+                write(tx, track, &ws::FILLER).await?;
+                Timer::after(PROBE_PAUSE).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One of the [`VIEWERS`] places, given back when dropped.

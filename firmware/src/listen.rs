@@ -5,7 +5,9 @@
 //! listener created before a socket in the middle of a handshake would
 //! therefore steal that client's repeated SYN. So idle sockets start to
 //! listen in ascending order and only above every handshake in progress, and
-//! a listener steps back when a lower socket becomes idle.
+//! a listener steps back when a lower socket becomes idle. That also hands
+//! new connections to the lower-numbered internal-SRAM sockets in `server`
+//! before the PSRAM overflow sockets.
 
 use embassy_futures::select::{Either, select};
 use embassy_net::tcp::{State, TcpSocket};
