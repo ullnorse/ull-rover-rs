@@ -47,6 +47,7 @@ const PORT: u16 = 80;
 /// its page keeps trying.
 const VIEWERS: u32 = 2;
 const _: () = assert!((VIEWERS as usize) < FRAMES);
+const _: () = assert!((VIEWERS as usize) == crate::camera::READERS);
 /// Connections at once: the videos, and room for pages to load and for the
 /// spare connections browsers open.
 pub const WORKERS: usize = 6;
@@ -113,7 +114,7 @@ const BUSY: &str =
 
 static SENT: AtomicU32 = AtomicU32::new(0);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
-static VIEWERS_NOW: AtomicU32 = AtomicU32::new(0);
+static VIEWER_SEATS: AtomicU32 = AtomicU32::new(0);
 static STALLED_VIEWERS: AtomicU32 = AtomicU32::new(0);
 static LONGEST_GAP_MS: AtomicU32 = AtomicU32::new(0);
 
@@ -158,7 +159,7 @@ pub fn counters() -> Counters {
 
 /// Videos open now.
 pub fn viewers() -> u32 {
-    VIEWERS_NOW.load(Ordering::Relaxed)
+    VIEWER_SEATS.load(Ordering::Relaxed).count_ones()
 }
 
 /// The longest time a viewer went without a new picture since the last call.
@@ -440,7 +441,7 @@ impl Connection {
                 Ok(())
             }
             Request::Upgrade(response) => {
-                let Some(_seat) = Seat::take(self.camera, self.index) else {
+                let Some(seat) = Seat::take(self.camera, self.index) else {
                     log::info!("viewer refused, {VIEWERS} are watching");
                     {
                         let track = RefCell::new(Track::new(None, None));
@@ -460,7 +461,7 @@ impl Connection {
                     Some(Watch::new(self.index, self.camera)),
                     Some(self.camera),
                 ));
-                let result = self.video(&track).await;
+                let result = self.video(&track, seat.reader).await;
                 crate::drive::release(self.index);
                 if let Some(watch) = track.into_inner().watch {
                     let now = Instant::now().as_millis();
@@ -500,7 +501,7 @@ impl Connection {
 
     /// Runs a WebSocket with concurrent RX and TX loops until the viewer closes
     /// it or the link fails.
-    async fn video(&mut self, track: &RefCell<Track>) -> Result<(), Lost> {
+    async fn video(&mut self, track: &RefCell<Track>, reader: usize) -> Result<(), Lost> {
         let camera = self.camera;
         let index = self.index;
         let (mut rx, mut tx) = self.socket.split();
@@ -689,7 +690,7 @@ impl Connection {
                     }
                     // Only then is the frame taken, so it is the newest.
                     turns::wait(index, since).await;
-                    camera.frame(last_sent).await
+                    camera.frame(reader, last_sent).await
                 };
 
                 match select4(wake_tx.wait(), Timer::at(wake), flushed, frame).await {
@@ -937,24 +938,40 @@ async fn probe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> Result<(), Los
 }
 
 /// One of the [`VIEWERS`] places, given back when dropped.
-struct Seat(&'static Camera, usize);
+struct Seat {
+    camera: &'static Camera,
+    worker: usize,
+    reader: usize,
+}
 
 impl Seat {
-    fn take(camera: &'static Camera, index: usize) -> Option<Self> {
-        VIEWERS_NOW
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
-                (now < VIEWERS).then_some(now + 1)
+    fn take(camera: &'static Camera, worker: usize) -> Option<Self> {
+        let mut reader = 0;
+        VIEWER_SEATS
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |mask| {
+                let free = (!mask).trailing_zeros();
+                if free < VIEWERS {
+                    reader = free as usize;
+                    Some(mask | (1 << free))
+                } else {
+                    None
+                }
             })
             .ok()
-            .map(|_| Self(camera, index))
+            .map(|_| Self {
+                camera,
+                worker,
+                reader,
+            })
     }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        set_viewer_stalled(self.1, false);
-        if VIEWERS_NOW.fetch_sub(1, Ordering::Relaxed) == 1 && viewers() == 0 {
-            self.0.observe_delivery(0, 0, 0, false, false);
+        set_viewer_stalled(self.worker, false);
+        let bit = 1_u32 << self.reader;
+        if VIEWER_SEATS.fetch_and(!bit, Ordering::AcqRel) == bit {
+            self.camera.observe_delivery(0, 0, 0, false, false);
         }
     }
 }

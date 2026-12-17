@@ -2,17 +2,25 @@
 //! ask for, measures the frame rate and restarts a sensor that went quiet.
 //! Viewers only read frames and post settings, so none can hold it up.
 
-use core::cell::Cell;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 
+use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, TimeoutError, Timer, with_timeout};
+use esp_hal::system::Cpu;
 use rover_link::{AdaptiveQuality, FrameSize, Quality, Setting, Settings};
+use static_cell::StaticCell;
 use ull_esp_board_esp32_cam::{self as board, BoardError, CameraParts, Led, Power, Sensor};
 use ull_esp_platform::camera::{Camera as Capture, Frame};
+
+use crate::StartError;
+
+/// Concurrent cross-core frame readers (matches `server::VIEWERS`).
+pub const READERS: usize = 2;
 
 /// Largest JPEG kept; a larger one is dropped. Three of these take 1.9 MB of
 /// the 4 MB PSRAM. UXGA at quality 12 was about 140 KB on the board, and a
@@ -34,18 +42,110 @@ struct Control {
     adaptive: AdaptiveQuality,
 }
 
-/// What the rest of the firmware sees of the camera.
+struct ReaderSlot {
+    wanted: Option<Option<u32>>,
+    ready: Option<Frame<'static>>,
+}
+
+impl ReaderSlot {
+    const fn new() -> Self {
+        Self {
+            wanted: None,
+            ready: None,
+        }
+    }
+}
+
+/// Core-1-only handle to the `I2S0` capture statistics (`Capture` is `!Send`
+/// and `!Sync` because its critical sections must mask `Interrupt::I2S0` on
+/// the core that bound it).
+pub struct Local {
+    capture: &'static Capture,
+}
+
+impl Local {
+    /// Frames lost in the capture since boot. Must run on Core 1 (`AppCpu`).
+    pub fn losses(&self) -> Losses {
+        let stats = self.capture.stats();
+        Losses {
+            too_large: stats.overflows,
+            cut_off: stats.truncated,
+            overruns: stats.overruns,
+            no_buffer: stats.dropped,
+        }
+    }
+}
+
+/// Cross-core camera handle (`Send + Sync`): Core 0 viewers request zero-copy
+/// PSRAM [`Frame`]s and post settings or delivery metrics; Core 1 owns the
+/// `I2S0` DMA capture and SCCB sensor bus.
 pub struct Camera {
-    capture: Capture,
     control: CriticalSectionMutex<Cell<Control>>,
     changed: Signal<CriticalSectionRawMutex, ()>,
     fps_x10: AtomicU16,
+    finished: AtomicU32,
+    readers: [CriticalSectionMutex<RefCell<ReaderSlot>>; READERS],
+    ask: [Signal<CriticalSectionRawMutex, ()>; READERS],
+    ready: [Signal<CriticalSectionRawMutex, ()>; READERS],
+    cancel: [Signal<CriticalSectionRawMutex, ()>; READERS],
 }
 
 impl Camera {
-    /// The newest frame, unless it is the one numbered `seen`; then the next.
-    pub async fn frame(&self, seen: Option<u32>) -> Frame<'_> {
-        self.capture.frame(seen).await
+    fn new(control: Control) -> Self {
+        Self {
+            control: CriticalSectionMutex::new(Cell::new(control)),
+            changed: Signal::new(),
+            fps_x10: AtomicU16::new(0),
+            finished: AtomicU32::new(0),
+            readers: [const { CriticalSectionMutex::new(RefCell::new(ReaderSlot::new())) };
+                READERS],
+            ask: [const { Signal::new() }; READERS],
+            ready: [const { Signal::new() }; READERS],
+            cancel: [const { Signal::new() }; READERS],
+        }
+    }
+
+    /// The newest frame in coherent PSRAM, unless it is the one numbered
+    /// `seen`; then the next. Cancellation immediately releases any buffer
+    /// Core 1 already claimed for `reader`.
+    pub async fn frame(&self, reader: usize, seen: Option<u32>) -> Frame<'static> {
+        struct Request<'a> {
+            camera: &'a Camera,
+            reader: usize,
+        }
+
+        impl Drop for Request<'_> {
+            fn drop(&mut self) {
+                let (stale, had_wanted) = self.camera.readers[self.reader].lock(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    (slot.ready.take(), slot.wanted.take().is_some())
+                });
+                drop(stale);
+                if had_wanted {
+                    self.camera.cancel[self.reader].signal(());
+                }
+            }
+        }
+
+        self.ready[reader].reset();
+        let stale = self.readers[reader].lock(|cell| {
+            let mut slot = cell.borrow_mut();
+            slot.wanted = Some(seen);
+            slot.ready.take()
+        });
+        drop(stale);
+        self.ask[reader].signal(());
+        let _request = Request {
+            camera: self,
+            reader,
+        };
+
+        loop {
+            if let Some(frame) = self.readers[reader].lock(|cell| cell.borrow_mut().ready.take()) {
+                return frame;
+            }
+            self.ready[reader].wait().await;
+        }
     }
 
     /// Posts a change; the camera task applies it.
@@ -76,7 +176,14 @@ impl Camera {
             let mut control = cell.get();
             let changed = control
                 .adaptive
-                .observe(now_ms, skipped, drain_ms, stuck_ms, viewers_active, any_stalled)
+                .observe(
+                    now_ms,
+                    skipped,
+                    drain_ms,
+                    stuck_ms,
+                    viewers_active,
+                    any_stalled,
+                )
                 .is_some();
             cell.set(control);
             changed
@@ -98,24 +205,20 @@ impl Camera {
         self.fps_x10.load(Ordering::Relaxed)
     }
 
-    /// Frames lost in the capture since boot.
-    pub fn losses(&self) -> Losses {
-        let stats = self.capture.stats();
-        Losses {
-            too_large: stats.overflows,
-            cut_off: stats.truncated,
-            overruns: stats.overruns,
-            no_buffer: stats.dropped,
-        }
-    }
-
     /// Frames that reached the end, whether or not a buffer was free.
     pub fn finished(&self) -> u32 {
-        let stats = self.capture.stats();
-        stats
+        self.finished.load(Ordering::Relaxed)
+    }
+
+    /// Refreshes [`Self::finished`] from Core 1's capture counters.
+    fn update_finished(&self, capture: &Capture) -> u32 {
+        let stats = capture.stats();
+        let finished = stats
             .frames
             .wrapping_add(stats.dropped)
-            .wrapping_add(stats.overflows)
+            .wrapping_add(stats.overflows);
+        self.finished.store(finished, Ordering::Relaxed);
+        finished
     }
 }
 
@@ -149,28 +252,35 @@ enum Fault {
     Timeout(#[from] TimeoutError),
 }
 
-/// Finds the sensor and starts the capture.
-pub async fn start(parts: CameraParts, flash: Led) -> Result<(Camera, Driver), BoardError> {
+/// Finds the sensor, binds `Interrupt::I2S0` to the calling core (`AppCpu`),
+/// starts capture, and spawns the camera control and frame-relay tasks on
+/// `spawner`.
+pub async fn start(
+    spawner: Spawner,
+    parts: CameraParts,
+    flash: Led,
+) -> Result<(&'static Camera, Local), StartError> {
+    static CAMERA: StaticCell<Camera> = StaticCell::new();
+    static CAPTURE: StaticCell<Capture> = StaticCell::new();
+
     let settings = Settings::default();
     let mut running = parts.start(&config(settings), FRAME_BYTES).await?;
     // Which sensor it is was unknown until now.
     set_flip(&mut running.sensor, settings.flip).await?;
     let (width, height) = settings.size.dimensions();
     log::info!(
-        "camera: {} {width}x{height} quality {}",
+        "camera: {} {width}x{height} quality {} on {:?}",
         running.sensor.name(),
-        settings.quality.get()
+        settings.quality.get(),
+        Cpu::current()
     );
     let control = Control {
         wanted: settings,
         adaptive: AdaptiveQuality::new(settings.quality),
     };
-    let camera = Camera {
-        capture: running.capture,
-        control: CriticalSectionMutex::new(Cell::new(control)),
-        changed: Signal::new(),
-        fps_x10: AtomicU16::new(0),
-    };
+    let capture = CAPTURE.init(running.capture);
+    let camera = CAMERA.init(Camera::new(control));
+    camera.update_finished(capture);
     let driver = Driver {
         sensor: running.sensor,
         power: running.power,
@@ -178,18 +288,55 @@ pub async fn start(parts: CameraParts, flash: Led) -> Result<(Camera, Driver), B
         applied: settings,
         applied_target: settings.quality,
     };
-    Ok((camera, driver))
+    for reader in 0..READERS {
+        spawner.spawn(
+            relay(camera, capture, reader).map_err(|_| StartError::Task("camera-relay"))?,
+        );
+    }
+    spawner.spawn(task(camera, capture, driver).map_err(|_| StartError::Task("camera"))?);
+    Ok((camera, Local { capture }))
+}
+
+#[embassy_executor::task(pool_size = READERS)]
+async fn relay(camera: &'static Camera, capture: &'static Capture, reader: usize) {
+    loop {
+        camera.cancel[reader].reset();
+        let wanted = camera.readers[reader].lock(|cell| cell.borrow().wanted);
+        let Some(seen) = wanted else {
+            camera.ask[reader].wait().await;
+            continue;
+        };
+        if let Either::First(frame) =
+            select(capture.frame(seen), camera.cancel[reader].wait()).await
+        {
+            camera.update_finished(capture);
+            let rejected = camera.readers[reader].lock(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.wanted == Some(seen) {
+                    slot.wanted = None;
+                    slot.ready.replace(frame)
+                } else {
+                    Some(frame)
+                }
+            });
+            let delivered = rejected.is_none();
+            drop(rejected);
+            if delivered {
+                camera.ready[reader].signal(());
+            }
+        }
+    }
 }
 
 #[embassy_executor::task]
-pub async fn task(camera: &'static Camera, mut driver: Driver) {
-    let mut last = (Instant::now(), camera.finished());
+async fn task(camera: &'static Camera, capture: &'static Capture, mut driver: Driver) {
+    let mut last = (Instant::now(), camera.update_finished(capture));
     let mut quiet_ticks = 0;
     loop {
         match select(camera.changed.wait(), Timer::at(last.0 + TICK)).await {
-            Either::First(()) => driver.follow(camera).await,
+            Either::First(()) => driver.follow(camera, capture).await,
             Either::Second(()) => {
-                let (now, finished) = (Instant::now(), camera.finished());
+                let (now, finished) = (Instant::now(), camera.update_finished(capture));
                 let frames = finished.wrapping_sub(last.1);
                 let millis = (now - last.0).as_millis().max(1);
                 let fps_x10 = u64::from(frames) * 10_000 / millis;
@@ -200,8 +347,8 @@ pub async fn task(camera: &'static Camera, mut driver: Driver) {
                 last = (now, finished);
                 quiet_ticks = if frames == 0 { quiet_ticks + 1 } else { 0 };
                 if quiet_ticks >= STALL_TICKS {
-                    log::warn!("camera: no frames, {:?}", camera.capture.stats());
-                    driver.restart(camera).await;
+                    log::warn!("camera: no frames, {:?}", capture.stats());
+                    driver.restart(capture).await;
                     quiet_ticks = 0;
                 }
             }
@@ -212,7 +359,7 @@ pub async fn task(camera: &'static Camera, mut driver: Driver) {
 impl Driver {
     /// Brings the sensor to the settings asked for and the live effective
     /// quality chosen by [`AdaptiveQuality`].
-    async fn follow(&mut self, camera: &Camera) {
+    async fn follow(&mut self, camera: &Camera, capture: &Capture) {
         let (wanted, effective) = camera.control.lock(|cell| {
             let control = cell.get();
             (control.wanted, control.adaptive.effective())
@@ -223,7 +370,7 @@ impl Driver {
         };
         let user_quality_changed = wanted.quality != self.applied_target;
         let prev_quality = self.applied.quality;
-        match self.apply(&camera.capture, desired).await {
+        match self.apply(capture, desired).await {
             Ok(()) => {
                 self.applied_target = wanted.quality;
                 if !user_quality_changed && self.applied.quality != prev_quality {
@@ -251,7 +398,7 @@ impl Driver {
                     }
                 });
                 // Part of the change may be in the sensor.
-                self.restart(camera).await;
+                self.restart(capture).await;
             }
         }
     }
@@ -287,15 +434,15 @@ impl Driver {
 
     /// Turns the sensor off and on and sets it up again. If that fails the
     /// missing frames bring the task back here.
-    async fn restart(&mut self, camera: &Camera) {
-        camera.capture.stop();
+    async fn restart(&mut self, capture: &Capture) {
+        capture.stop();
         self.power.set(false).await;
         Timer::after(POWER_OFF).await;
         self.power.set(true).await;
         let mut config = config(self.applied);
         config.flip ^= upside_down(&self.sensor);
         let done = with_timeout(SENSOR_WAIT, self.sensor.reinit(&config)).await;
-        camera.capture.start();
+        capture.start();
         match done
             .map_err(Fault::from)
             .and_then(|r| r.map_err(Fault::from))

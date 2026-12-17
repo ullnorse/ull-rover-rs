@@ -95,21 +95,50 @@ lights up.
 
 ## Firmware
 
-| File in `firmware/src` | Job |
-|---|---|
-| `main.rs` | start-up and the log |
-| `camera.rs` | one task that owns the sensor |
-| `drive.rs` | one task that owns the motors and their deadman timer |
-| `motors.rs` | two `ull-l298n` channels on MCPWM0 |
-| `network.rs` | the rover's network, or the one at home |
-| `server.rs` | page, video and drive commands, one task per connection |
-| `listen.rs` | several sockets on port 80 |
-| `turns.rs` | which connection may use the radio next |
-| `heap.rs` | free internal heap, now and at its lowest |
+| File in `firmware/src` | Core | Job |
+|---|---|---|
+| `main.rs` | Core 0 + Core 1 | dual-core start-up, coherent PSRAM bring-up and the 5 s log |
+| `camera.rs` | Core 1 (`AppCpu`) | `I2S0` DMA capture, SCCB sensor control and zero-copy frame relay |
+| `drive.rs` | Core 1 (`AppCpu`) | motor task and its 500 ms deadman timer |
+| `motors.rs` | Core 1 (`AppCpu`) | two `ull-l298n` channels on `MCPWM0` |
+| `network.rs` | Core 0 (`ProCpu`) | the rover's SoftAP network, or the home network (`esp-radio` + `smoltcp`) |
+| `server.rs` | Core 0 (`ProCpu`) | page, video and drive commands, one task per connection |
+| `listen.rs` | Core 0 (`ProCpu`) | several sockets on port 80 |
+| `turns.rs` | Core 0 (`ProCpu`) | which connection may use the radio next |
+| `heap.rs` | shared | free internal heap, now and at its lowest |
 
-The camera interrupt fills one of three frame buffers in PSRAM. A video task
-takes the newest finished frame and copies it into its socket, its only copy on
-the way to the network stack, then gives the buffer back.
+### Dual-core split and coherent PSRAM
+
+`ull-rover` splits work across both Xtensa LX6 cores of the classic ESP32:
+
+- **Core 0 (`ProCpu`)** runs `esp-radio` Wi-Fi (driver tasks, timers and MAC
+  interrupts are pinned to `ProCpu`), the `embassy-net` / `smoltcp` TCP/IP stack
+  and DHCP server, `announce`, and all six HTTP/WebSocket worker tasks.
+- **Core 1 (`AppCpu`)** runs `drive::start` / `drive::task` (`MCPWM0` on
+  GPIO14/15/13/12, driven low right at boot), `camera::start` / `camera::task`
+  and its two zero-copy frame-relay tasks, the `I2S0` camera DMA interrupt
+  handler (bound to `AppCpu` on initialization), and the 5-second `report`
+  serial telemetry log.
+
+At boot `ull_esp_platform::runtime::start_second_core_with_setup` starts
+`AppCpu` with its cache enabled and holds it unstalled in internal IRAM while
+`ProCpu` configures `SPI0`/`SPI1` and maps all 4 MiB of PSRAM in
+`PsramVaddrMode::Evenodd`. `Evenodd` stripes even 32-byte cache lines through
+`ProCpu`'s cache and odd lines through `AppCpu`'s cache across the entire 4 MiB
+external window, giving hardware cache coherence between Core 1's `I2S0` ISR
+writes and Core 0's `TcpSocket` reads with zero manual cache flushes — while
+splitting PSRAM cache pressure evenly across both caches even though all 1.98 MB
+of PSRAM buffers sit in the lower 2 MiB (where `LowHigh` would route every line
+through `ProCpu`'s cache alone). Because both cores and PSRAM are active,
+`esp-hal` arms its `TIMG1` stage-0 level-4 watchdog workaround for ESP32 v3.0 /
+v3.1 errata WDT-3.15, so `TIMG1` (`board.watchdog`) is left untouched by the
+application. `wheel-test` stays single-core without Wi-Fi or PSRAM.
+
+The camera interrupt on Core 1 fills one of three frame buffers in coherent
+PSRAM. A video task on Core 0 awaits the newest finished `Frame<'static>`
+through its dedicated relay slot and copies the JPEG slice straight into its
+socket, its only copy on the way to the network stack, then drops the `Frame` to
+release the slot.
 
 Once a connection upgrades to `/ws`, `server.rs` splits the `TcpSocket` into a
 reader and a writer running concurrently inside the worker task:
@@ -273,37 +302,41 @@ the Ethernet-medium stack carries full 1500-byte IP packets (1460-byte TCP MSS).
 
 ### Memory
 
-From the linked image (`opt-level = 2`, with `rover-link`, `smoltcp`, and
-`ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
+From the linked dual-core image (`opt-level = 2`, with `rover-link`, `smoltcp`,
+and `ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
 
 | Internal RAM | Bytes |
 |---|---|
-| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 69,920 |
-| Static data without the ring, primary TX buffer and heap | 52,152 |
+| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 70,596 |
+| Static data without the ring, primary TX buffer and heap | 53,000 |
 | Camera DMA ring | 32,832 |
 | Worker 0 primary TCP TX buffer (`.bss`) | 24,576 |
 | Heap, two regions (64 KiB `.bss` + 96 KiB reclaimed `dram2`) | 163,840 |
-| Main stack (`.stack`) | 21,512 |
+| Core 0 main stack (`.stack`) | 20,656 |
+| Core 1 (`AppCpu`) main stack (allocated once from internal heap) | 8,192 |
 
 Workers `0` and `1` (matching the 2-viewer limit) keep `24 KiB` TX and `2 KiB`
 RX buffers in internal SRAM so JPEG copies and TCP checksums/retransmits avoid
 external SPI PSRAM wait states: worker `0`'s `24 KiB` TX buffer sits in `.bss`,
 while worker `0`'s `2 KiB` RX buffer and worker `1`'s `24 KiB` TX + `2 KiB` RX
-buffers (`28 KiB` total) come from the internal heap at start-up.
+buffers (`28 KiB` total), together with Core 1's `8 KiB` stack, come from the
+internal heap at start-up.
 
 The rest of the internal heap is for Wi-Fi. By `esp-radio`'s defaults that is
 10 fixed receive buffers and up to 32 receive and 32 send buffers of about
-1.6 KB each, plus the driver's own state and task stacks. After the `28 KiB`
-primary socket allocation, about `82 KiB` of internal heap remain free when
-idle on hardware (`129 KiB` in `jumperwire hil`), and the observed main-stack
-peak is under `6.1 KB` (`4,560 B` in `jumperwire hil`, leaving > 4.7× headroom
-inside the `21,512 B` stack). `observe()` samples `heap::free_internal()` at
-most once every 250 ms per viewer so critical-section heap walks do not mask
-camera DMA interrupts on every TCP wakeup.
+1.6 KB each, plus the driver's own state and task stacks. After the `8 KiB`
+Core 1 stack and `28 KiB` primary socket allocations, about `74 KiB` of internal
+heap remain free when idle on hardware (`121 KiB` in `jumperwire hil`). Core 0's
+observed main-stack peak drops to `4,432 B` in `jumperwire hil` (> 4.6× headroom
+inside the `20,656 B` `.stack`), and Core 1's observed stack peak is `1,900 B`
+(> 4.3× headroom inside its `8,192 B` stack). `observe()` samples
+`heap::free_internal()` at most once every 250 ms per viewer so heap walks do
+not contend with Core 1 or mask local interrupts on every TCP wakeup.
 
-PSRAM holds the three camera frame buffers (1.9 MB), the 2 KB HTTP request
-scratch buffers, and the four overflow sockets' buffers (`32 KiB` TX + `2 KiB`
-RX each).
+All 4 MiB of coherent `Evenodd` PSRAM are available (`2,104 KiB` free after
+start-up): PSRAM holds the three camera frame buffers (1.9 MB), the 2 KB HTTP
+request scratch buffers, and the four overflow sockets' buffers (`32 KiB` TX +
+`2 KiB` RX each).
 
 ## Measurements
 
