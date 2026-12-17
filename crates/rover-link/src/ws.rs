@@ -163,6 +163,11 @@ impl Receiver {
                 .ok()
                 .filter(|&len| len <= MAX_PAYLOAD)
                 .ok_or(Error::TooLong)?;
+            // RFC 6455 §5.2 requires the minimal payload length encoding:
+            // masked frames with payload <= 125 bytes always have a 6-byte header.
+            if start != 6 {
+                return Err(Error::Header);
+            }
             let end = start + payload_len;
             if end > unread.len() {
                 return Ok(None);
@@ -301,6 +306,22 @@ mod tests {
             feed(&mut receiver, bytes);
             assert_eq!(receiver.next().expect_err("refused"), error, "{bytes:02x?}");
         }
+    }
+
+    #[test]
+    fn non_minimal_extended_lengths_are_refused() {
+        // 16-bit extended length (126) encoding 4 bytes of payload.
+        let len16 = [0x82, 0xfe, 0x00, 0x04, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0];
+        let mut receiver = Receiver::new();
+        feed(&mut receiver, &len16);
+        assert_eq!(receiver.next().expect_err("non-minimal 16-bit"), Error::Header);
+
+        // 64-bit extended length (127) encoding 125 bytes of payload.
+        let mut len64 = std::vec![0x82, 0xff, 0, 0, 0, 0, 0, 0, 0, 125, 0x12, 0x34, 0x56, 0x78];
+        len64.resize(len64.len() + 125, 0);
+        let mut receiver = Receiver::new();
+        feed(&mut receiver, &len64);
+        assert_eq!(receiver.next().expect_err("non-minimal 64-bit"), Error::Header);
     }
 
     /// The receiver must always make room, or a reader would spin on an

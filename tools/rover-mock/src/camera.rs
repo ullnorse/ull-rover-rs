@@ -150,7 +150,10 @@ impl Viewer<'_> {
         let now_ms = self.shared.boot.elapsed().as_millis() as u64;
         let mut state = self.shared.state();
         let active = state.viewers > 0;
-        if let Some((from, to)) = state.adaptive.observe(now_ms, skipped, drain_ms, 0, active) {
+        if let Some((from, to)) = state
+            .adaptive
+            .observe(now_ms, skipped, drain_ms, 0, active, false)
+        {
             println!("camera: adaptive quality {} -> {}", from.get(), to.get());
         }
     }
@@ -185,7 +188,7 @@ impl Drop for Viewer<'_> {
         state.viewers -= 1;
         state.drive.release(self.id);
         if state.viewers == 0
-            && let Some((from, to)) = state.adaptive.observe(now_ms, 0, 0, 0, false)
+            && let Some((from, to)) = state.adaptive.observe(now_ms, 0, 0, 0, false, false)
         {
             println!("camera: adaptive quality {} -> {}", from.get(), to.get());
         }

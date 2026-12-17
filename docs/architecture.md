@@ -125,9 +125,11 @@ reader and a writer running concurrently inside the worker task:
   and the 5 s stall deadline, with no polling timers.
 
 `turns.rs` likewise wakes waiting video tasks via an `embassy_sync::watch::Watch`
-as soon as a peer's `Sending` guard drops. `listen.rs` hands incoming
-connections to the lowest-numbered idle worker first so active viewers take the
-internal-SRAM sockets (`0..2`) before the PSRAM overflow sockets (`2..6`).
+as soon as a peer's `Sending` or `Waiting` guard drops. `listen.rs` hands
+incoming connections to the lowest-numbered idle worker first so active viewers
+normally take the internal-SRAM sockets (`0..2`) before the PSRAM overflow
+sockets (`2..6`); `/ws` also works seamlessly on `2..6` during concurrent page
+loads or browser preconnects.
 
 ### Limits
 

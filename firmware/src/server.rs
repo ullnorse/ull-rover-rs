@@ -56,7 +56,9 @@ pub const SOCKETS: usize = WORKERS + 1;
 /// Primary workers (`0..PRIMARY_WORKERS`) keep their TCP buffers in internal
 /// SRAM so JPEG copies and smoltcp checksums/retransmits avoid external SPI
 /// PSRAM wait states. [`crate::listen`] hands incoming connections to the
-/// lowest idle worker first, so active viewers take these sockets.
+/// lowest idle worker first, so active viewers normally take these sockets;
+/// during concurrent page loads or browser preconnects, `/ws` also works
+/// seamlessly on PSRAM overflow sockets (`PRIMARY_WORKERS..WORKERS`).
 const PRIMARY_WORKERS: usize = VIEWERS as usize;
 const RX_BYTES: usize = 2048;
 const PRIMARY_TX_BYTES: usize = 24 * 1024;
@@ -112,7 +114,23 @@ const BUSY: &str =
 static SENT: AtomicU32 = AtomicU32::new(0);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 static VIEWERS_NOW: AtomicU32 = AtomicU32::new(0);
+static STALLED_VIEWERS: AtomicU32 = AtomicU32::new(0);
 static LONGEST_GAP_MS: AtomicU32 = AtomicU32::new(0);
+
+const ACK_STALL_MS: u64 = AdaptiveQuality::DRAIN_BACKOFF_MS as u64 + 1;
+
+fn set_viewer_stalled(index: usize, stalled: bool) {
+    let bit = 1_u32 << index;
+    if stalled {
+        STALLED_VIEWERS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        STALLED_VIEWERS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
+fn any_viewer_stalled() -> bool {
+    STALLED_VIEWERS.load(Ordering::Relaxed) != 0
+}
 
 /// Frames since boot, all viewers together.
 #[derive(Copy, Clone)]
@@ -243,6 +261,7 @@ struct Connection {
 
 /// Follows one viewer, for the log.
 struct Watch {
+    index: usize,
     gaps: GapWatch,
     heard: Instant,
     /// Since when the viewer has every frame sent to it, some of them not
@@ -258,9 +277,10 @@ struct Watch {
 }
 
 impl Watch {
-    fn new(camera: &Camera) -> Self {
+    fn new(index: usize, camera: &Camera) -> Self {
         let now = Instant::now();
         Self {
+            index,
             gaps: GapWatch::new(now.as_millis(), camera.finished()),
             heard: now,
             unacknowledged: None,
@@ -287,15 +307,16 @@ impl Watch {
     }
 
     /// The viewer has a new picture.
-    fn shown(&mut self, index: usize, camera: &Camera) {
+    fn shown(&mut self, camera: &Camera) {
         self.unacknowledged = None;
+        set_viewer_stalled(self.index, false);
         let now = Instant::now();
         let gap = self.gaps.shown(now.as_millis(), camera.finished());
         let length = u32::try_from(gap.length_ms).unwrap_or(u32::MAX);
         LONGEST_GAP_MS.fetch_max(length, Ordering::Relaxed);
         if gap.is_long() && self.logged.is_none_or(|at| now >= at + GAP_LOG_INTERVAL) {
             self.logged = Some(now);
-            log::warn!("viewer {index}: {gap}");
+            log::warn!("viewer {}: {gap}", self.index);
         }
     }
 }
@@ -334,6 +355,9 @@ impl Track {
             let unread_ms = watch
                 .unacknowledged
                 .map_or(0, |since| now.saturating_duration_since(since).as_millis());
+            if unread_ms >= ACK_STALL_MS {
+                set_viewer_stalled(watch.index, true);
+            }
             let silent_ms = now.saturating_duration_since(watch.heard).as_millis();
             watch.gaps.observe(&Moment {
                 queued,
@@ -345,7 +369,7 @@ impl Track {
             if stuck_u32 >= AdaptiveQuality::STUCK_BACKOFF_MS
                 && let Some(camera) = self.camera
             {
-                camera.observe_delivery(0, 0, stuck_u32, true);
+                camera.observe_delivery(0, 0, stuck_u32, true, any_viewer_stalled());
             }
         }
         progress
@@ -358,6 +382,9 @@ impl Track {
             let unread_ms = watch
                 .unacknowledged
                 .map_or(0, |since| now.saturating_duration_since(since).as_millis());
+            if unread_ms >= ACK_STALL_MS {
+                set_viewer_stalled(watch.index, true);
+            }
             let silent_ms = now.saturating_duration_since(watch.heard).as_millis();
             watch.gaps.observe(&Moment {
                 queued: 0,
@@ -393,22 +420,35 @@ impl Connection {
                 let _ = write!(head, "{page}");
                 let sending = Sending::new(self.index);
                 let track = RefCell::new(Track::new(None, None));
+                {
+                    let (_, mut tx) = self.socket.split();
+                    send(&mut tx, &track, &sending, head.as_bytes(), end).await?;
+                    send(&mut tx, &track, &sending, page.body(), end).await?;
+                }
+                // Queue FIN before draining so smoltcp piggybacks it on the last segment.
+                self.socket.close();
                 let (_, mut tx) = self.socket.split();
-                send(&mut tx, &track, &sending, head.as_bytes(), end).await?;
-                send(&mut tx, &track, &sending, page.body(), end).await?;
                 drain(&mut tx, &track, &sending, 0, end).await
             }
             Request::Refuse(response) => {
-                let track = RefCell::new(Track::new(None, None));
-                let (_, mut tx) = self.socket.split();
-                reply(&mut tx, &track, response.as_bytes(), end).await
-            }
-            Request::Upgrade(response) => {
-                let Some(_seat) = Seat::take(self.camera) else {
-                    log::info!("viewer refused, {VIEWERS} are watching");
+                {
                     let track = RefCell::new(Track::new(None, None));
                     let (_, mut tx) = self.socket.split();
-                    return reply(&mut tx, &track, BUSY.as_bytes(), end).await;
+                    reply(&mut tx, &track, response.as_bytes(), end).await?;
+                }
+                self.socket.close();
+                Ok(())
+            }
+            Request::Upgrade(response) => {
+                let Some(_seat) = Seat::take(self.camera, self.index) else {
+                    log::info!("viewer refused, {VIEWERS} are watching");
+                    {
+                        let track = RefCell::new(Track::new(None, None));
+                        let (_, mut tx) = self.socket.split();
+                        reply(&mut tx, &track, BUSY.as_bytes(), end).await?;
+                    }
+                    self.socket.close();
+                    return Ok(());
                 };
                 {
                     let track = RefCell::new(Track::new(None, None));
@@ -417,7 +457,7 @@ impl Connection {
                 }
                 log::info!("viewer {} joined", self.index);
                 let track = RefCell::new(Track::new(
-                    Some(Watch::new(self.camera)),
+                    Some(Watch::new(self.index, self.camera)),
                     Some(self.camera),
                 ));
                 let result = self.video(&track).await;
@@ -517,7 +557,7 @@ impl Connection {
                                 let mut t = track.borrow_mut();
                                 t.record_moment(now);
                                 if let Some(watch) = &mut t.watch {
-                                    watch.shown(index, camera);
+                                    watch.shown(camera);
                                 }
                                 notify_tx = true;
                             }
@@ -536,6 +576,7 @@ impl Connection {
                             notify_tx = true;
                         }
                         Event::Close(packet) => {
+                            crate::drive::release(index);
                             control.borrow_mut().closing = Some(packet);
                             wake_tx.signal(());
                             return pending().await;
@@ -601,6 +642,12 @@ impl Connection {
                         let mut t = track.borrow_mut();
                         if let Some(watch) = &mut t.watch {
                             let since = *watch.unacknowledged.get_or_insert(now);
+                            let stall_at = since + Duration::from_millis(ACK_STALL_MS);
+                            if now >= stall_at {
+                                set_viewer_stalled(index, true);
+                            } else {
+                                wake = wake.min(stall_at);
+                            }
                             if watch.cut {
                                 let release_at = since.max(watch.released) + ACK_WAIT;
                                 if now >= release_at {
@@ -676,9 +723,15 @@ impl Connection {
                         .unwrap_or(u32::MAX);
                         let peak_stuck_ms = track.borrow_mut().take_peak_stuck_ms();
                         SENT.fetch_add(1, Ordering::Relaxed);
-                        let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last) - 1);
+                        let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
                         SKIPPED.fetch_add(skipped, Ordering::Relaxed);
-                        camera.observe_delivery(skipped, drain_ms, peak_stuck_ms, true);
+                        camera.observe_delivery(
+                            skipped,
+                            drain_ms,
+                            peak_stuck_ms,
+                            true,
+                            any_viewer_stalled(),
+                        );
                         last_sent = Some(seq);
                         ready = None;
                     }
@@ -874,7 +927,7 @@ async fn probe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> Result<(), Los
     };
     if should_probe {
         for _ in 0..Recovery::PROBES {
-            if tx.send_capacity() - tx.send_queue() >= ws::FILLER.len() {
+            if tx.send_capacity().saturating_sub(tx.send_queue()) >= ws::FILLER.len() {
                 write(tx, track, &ws::FILLER).await?;
                 Timer::after(PROBE_PAUSE).await;
             }
@@ -884,23 +937,24 @@ async fn probe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> Result<(), Los
 }
 
 /// One of the [`VIEWERS`] places, given back when dropped.
-struct Seat(&'static Camera);
+struct Seat(&'static Camera, usize);
 
 impl Seat {
-    fn take(camera: &'static Camera) -> Option<Self> {
+    fn take(camera: &'static Camera, index: usize) -> Option<Self> {
         VIEWERS_NOW
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |now| {
                 (now < VIEWERS).then_some(now + 1)
             })
             .ok()
-            .map(|_| Self(camera))
+            .map(|_| Self(camera, index))
     }
 }
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        if VIEWERS_NOW.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.0.observe_delivery(0, 0, 0, viewers() > 0);
+        set_viewer_stalled(self.1, false);
+        if VIEWERS_NOW.fetch_sub(1, Ordering::Relaxed) == 1 && viewers() == 0 {
+            self.0.observe_delivery(0, 0, 0, false, false);
         }
     }
 }

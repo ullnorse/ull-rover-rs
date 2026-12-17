@@ -69,13 +69,14 @@ impl Camera {
         drain_ms: u32,
         stuck_ms: u32,
         viewers_active: bool,
+        any_stalled: bool,
     ) {
         let now_ms = Instant::now().as_millis();
         let changed = self.control.lock(|cell| {
             let mut control = cell.get();
             let changed = control
                 .adaptive
-                .observe(now_ms, skipped, drain_ms, stuck_ms, viewers_active)
+                .observe(now_ms, skipped, drain_ms, stuck_ms, viewers_active, any_stalled)
                 .is_some();
             cell.set(control);
             changed
@@ -240,6 +241,7 @@ impl Driver {
                     quality: self.applied_target,
                     ..self.applied
                 };
+                self.applied.quality = self.applied_target;
                 camera.control.lock(|cell| {
                     let mut control = cell.get();
                     if control.wanted == wanted {
