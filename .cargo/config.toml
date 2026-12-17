@@ -2,11 +2,12 @@
 runner = "espflash flash --monitor --baud 921600 --chip esp32"
 rustflags = [
   "-C", "link-arg=-nostartfiles",
-  "-Z", "stack-protector=all",
+  "-Z", "stack-protector=strong",
 ]
 
 [env]
 ESP_LOG = "info"
+ESP_RADIO_CONFIG_WIFI_MTU = "1514"
 
 [build]
 target = "xtensa-esp32-none-elf"

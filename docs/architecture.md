@@ -45,10 +45,11 @@ also carries settings, clock samples and the drive commands.
 
 ## Protocol
 
-`GET /` returns the page, `GET /ws` becomes a WebSocket. An `Origin` other than
-the rover itself is refused. Each message is one binary WebSocket message:
-a kind byte, then little-endian fields. `-` is a zero byte. Receivers skip
-kinds they do not know.
+`GET /` returns the page (pre-compressed with gzip when `Accept-Encoding`
+offers it: 9.3 KB instead of 29.4 KB), `GET /ws` becomes a WebSocket. An
+`Origin` other than the rover itself is refused. Each message is one binary
+WebSocket message: a kind byte, then little-endian fields. `-` is a zero byte.
+Receivers skip kinds they do not know.
 
 | Kind | Sent by | Bytes after the kind |
 |---|---|---|
@@ -84,10 +85,13 @@ Order and timing:
 4. The rover drops a page that is silent for 5 s; the page reconnects after 5 s
    without a message. A hidden page closes its socket.
 
-The page takes the device clock from the ping with the shortest round trip. Its
-latency figure runs from capture to the end of drawing, and can be off by half
-of that round trip. It does not include the exposure before the capture time,
-nor the time until the display lights up.
+The page stamps each ping with a monotonic `u32` token, remembers the exact
+`performance.now()` timestamp locally, and takes the device clock from the ping
+with the shortest sub-millisecond round trip. The rover timestamps incoming
+pings on arrival before queueing the pong. The latency figure runs from capture
+to the end of drawing, and can be off by half of that round trip. It does not
+include the exposure before the capture time, nor the time until the display
+lights up.
 
 ## Firmware
 
@@ -106,6 +110,24 @@ nor the time until the display lights up.
 The camera interrupt fills one of three frame buffers in PSRAM. A video task
 takes the newest finished frame and copies it into its socket, its only copy on
 the way to the network stack, then gives the buffer back.
+
+Once a connection upgrades to `/ws`, `server.rs` splits the `TcpSocket` into a
+reader and a writer running concurrently inside the worker task:
+
+- **`rx_loop`** unmasks incoming WebSocket frames in place and immediately runs
+  `drive::set`, `window.ack`, and `camera.set`, timestamps pings on arrival, and
+  hands control replies (`Pong`, WebSocket ping/close replies, and settings
+  status triggers) to `tx_loop` through a task-local signal so drive and stop
+  commands never wait behind an outbound JPEG drain.
+- **`tx_loop`** is the sole writer on the socket so control replies never
+  interleave inside a JPEG frame. Buffer drains wake directly on `smoltcp`'s
+  `tx_waker` (`TcpWriter::flush`) raced against the next 100 ms recovery probe
+  and the 5 s stall deadline, with no polling timers.
+
+`turns.rs` likewise wakes waiting video tasks via an `embassy_sync::watch::Watch`
+as soon as a peer's `Sending` guard drops. `listen.rs` hands incoming
+connections to the lowest-numbered idle worker first so active viewers take the
+internal-SRAM sockets (`0..2`) before the PSRAM overflow sockets (`2..6`).
 
 ### Limits
 
@@ -221,31 +243,42 @@ sign-in page. An iPhone 13 kept its 5G connection while it showed the video.
 
 In this mode the page shows no signal strength: `esp-radio` does not report it
 for a phone that joined. With `home-wifi` it is the home network's signal at
-the rover.
+the rover. `ESP_RADIO_CONFIG_WIFI_MTU` is set to `1514` so the Ethernet-medium
+stack carries full 1500-byte IP packets (1460-byte TCP MSS).
 
 ### Memory
 
-From the linked image:
+From the linked image (`opt-level = 2`, with `rover-link`, `smoltcp`, and
+`ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
 
 | Internal RAM | Bytes |
 |---|---|
-| Code that must run from RAM | 67,140 |
-| Static data without the ring and heap | 47,760 |
+| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 69,920 |
+| Static data without the ring, primary TX buffer and heap | 51,928 |
 | Camera DMA ring | 32,832 |
-| Heap, two regions | 163,840 |
-| Main stack | 50,472 |
+| Worker 0 primary TCP TX buffer (`.bss`) | 24,576 |
+| Heap, two regions (64 KiB `.bss` + 96 KiB reclaimed `dram2`) | 163,840 |
+| Main stack (`.stack`) | 21,736 |
 
-The heap is for Wi-Fi. By `esp-radio`'s defaults that is 10 fixed receive
-buffers and up to 32 receive and 32 send buffers of about 1.6 KB each, at most
-about 118 KB, plus the driver's own state and task stacks. All of them in use
-at once would not fit. The driver then drops what it receives; `esp-radio` keeps
-a packet to send and tries again, and the network stack waits for it. With the
-network up and nobody joined, 110 KiB of the heap are free. With one viewer over
-Wi-Fi it was 86 KiB or more, looked at every 5 s, and the main stack reached
-6,080 bytes.
+Workers `0` and `1` (matching the 2-viewer limit) keep `24 KiB` TX and `2 KiB`
+RX buffers in internal SRAM so JPEG copies and TCP checksums/retransmits avoid
+external SPI PSRAM wait states: worker `0`'s `24 KiB` TX buffer sits in `.bss`,
+while worker `0`'s `2 KiB` RX buffer and worker `1`'s `24 KiB` TX + `2 KiB` RX
+buffers (`28 KiB` total) come from the internal heap at start-up.
 
-PSRAM holds the frame buffers (1.9 MB) and the sockets' buffers (35 KB for each
-connection).
+The rest of the internal heap is for Wi-Fi. By `esp-radio`'s defaults that is
+10 fixed receive buffers and up to 32 receive and 32 send buffers of about
+1.6 KB each, plus the driver's own state and task stacks. After the `28 KiB`
+primary socket allocation, about `82 KiB` of internal heap remain free when
+idle on hardware (`129 KiB` in `jumperwire hil`), and the observed main-stack
+peak is under `6.1 KB` (`4,672 B` in `jumperwire hil`, leaving > 4.6× headroom
+inside the `21,736 B` stack). `observe()` samples `heap::free_internal()` at
+most once every 250 ms per viewer so critical-section heap walks do not mask
+camera DMA interrupts on every TCP wakeup.
+
+PSRAM holds the three camera frame buffers (1.9 MB), the 2 KB HTTP request
+scratch buffers, and the four overflow sockets' buffers (`32 KiB` TX + `2 KiB`
+RX each).
 
 ## Measurements
 
