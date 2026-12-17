@@ -14,13 +14,24 @@ use crate::StartError;
 /// the client at home.
 static RESOURCES: WifiStackResources<{ crate::server::SOCKETS + 1 }> = WifiStackResources::new();
 
+/// Maximum Wi-Fi transmit power in 0.25 dBm steps (`8..=80`, i.e. 2..=20 dBm).
+/// Defaults to `68` (17.00 dBm) to keep PA supply spikes and close-range EVM
+/// distortion down while retaining indoor range.
+const TX_POWER_QDBM: i8 = match option_env!("ROVER_WIFI_TX_POWER_QDBM") {
+    Some(power) => match i8::from_str_radix(power, 10) {
+        Ok(power @ 8..=80) => power,
+        _ => panic!("ROVER_WIFI_TX_POWER_QDBM must be 8 to 80"),
+    },
+    None => 68,
+};
+
 #[cfg(not(feature = "home-wifi"))]
 pub use own::{signal, start};
 
 #[cfg(not(feature = "home-wifi"))]
 mod own {
     use embassy_net::Ipv4Address;
-    use ull_esp_platform::wifi::{AccessPointNetwork, Gateway};
+    use ull_esp_platform::wifi::{AccessPointNetwork, Gateway, access_point_rssi_dbm};
 
     use super::*;
 
@@ -60,6 +71,7 @@ mod own {
         ip: Ipv4Address::new(192, 168, 4, 1),
         gateway: Gateway::None,
         channel: CHANNEL,
+        max_tx_power_qdbm: Some(TX_POWER_QDBM),
     };
 
     pub fn start(spawner: Spawner, wifi: Wifi, _: Flash) -> Result<Stack<'static>, StartError> {
@@ -69,13 +81,18 @@ mod own {
             Some(_) => "set by ROVER_AP_PASSWORD",
             None => DEFAULT_PASSWORD,
         };
-        log::info!("join the Wi-Fi network \"{NAME}\", password: {password}, channel {CHANNEL}");
+        log::info!(
+            "join the Wi-Fi network \"{NAME}\", password: {password}, channel {CHANNEL} \
+             (HT20, DTIM 1, TX power {}.{:02} dBm / {TX_POWER_QDBM} qdBm)",
+            TX_POWER_QDBM / 4,
+            (TX_POWER_QDBM % 4) * 25,
+        );
         Ok(stack)
     }
 
-    /// esp-radio does not report the signal of a phone that joined.
-    pub const fn signal() -> Option<i8> {
-        None
+    /// Signal strength in dBm of the weakest phone joined to the rover's AP.
+    pub fn signal() -> Option<i8> {
+        access_point_rssi_dbm()
     }
 }
 
@@ -101,10 +118,15 @@ mod home {
             Source::None => return Err(StartError::NoCredentials),
         };
         let name = settings.wifi_ssid.as_str();
-        log::info!("joining the Wi-Fi network \"{name}\" ({origin})");
+        log::info!(
+            "joining the Wi-Fi network \"{name}\" ({origin}, HT20, TX power {}.{:02} dBm / \
+             {TX_POWER_QDBM} qdBm)",
+            TX_POWER_QDBM / 4,
+            (TX_POWER_QDBM % 4) * 25,
+        );
         let config = WifiConfig::new(name, settings.wifi_password.as_str());
-        let station =
-            wifi.into_station_with(spawner, &config, StationNetworkConfig::dhcpv4(), &RESOURCES)?;
+        let net_config = StationNetworkConfig::dhcpv4().with_max_tx_power_qdbm(TX_POWER_QDBM);
+        let station = wifi.into_station_with(spawner, &config, net_config, &RESOURCES)?;
         Ok(station.stack())
     }
 

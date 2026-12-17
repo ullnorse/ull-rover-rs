@@ -5,9 +5,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use rover_drive::Drive;
-use rover_link::{DRIVE_DEADMAN_MS, FrameInfo, FrameSize, Setting, Settings, Status};
+use rover_link::{
+    AdaptiveQuality, DRIVE_DEADMAN_MS, FrameInfo, FrameSize, Quality, Setting, Settings, Status,
+};
 
 use crate::link::sleep_until;
 use crate::picture::Picture;
@@ -76,6 +78,7 @@ impl DriveState {
 #[derive(Default)]
 struct State {
     settings: Settings,
+    adaptive: AdaptiveQuality,
     drive: DriveState,
     newest: Option<Arc<Frame>>,
     fps_x10: u16,
@@ -136,7 +139,20 @@ impl Viewer<'_> {
     }
 
     pub fn set(&self, setting: Setting) {
-        self.shared.state().settings.apply(setting);
+        let mut state = self.shared.state();
+        state.settings.apply(setting);
+        if let Setting::Quality(quality) = setting {
+            state.adaptive.set_target(quality);
+        }
+    }
+
+    pub fn observe_delivery(&self, skipped: u32, drain_ms: u32) {
+        let now_ms = self.shared.boot.elapsed().as_millis() as u64;
+        let mut state = self.shared.state();
+        let active = state.viewers > 0;
+        if let Some((from, to)) = state.adaptive.observe(now_ms, skipped, drain_ms, 0, active) {
+            println!("camera: adaptive quality {} -> {}", from.get(), to.get());
+        }
     }
 
     pub fn drive(&self, throttle: i16, turn: i16) {
@@ -164,9 +180,15 @@ impl Viewer<'_> {
 
 impl Drop for Viewer<'_> {
     fn drop(&mut self) {
+        let now_ms = self.shared.boot.elapsed().as_millis() as u64;
         let mut state = self.shared.state();
         state.viewers -= 1;
         state.drive.release(self.id);
+        if state.viewers == 0
+            && let Some((from, to)) = state.adaptive.observe(now_ms, 0, 0, 0, false)
+        {
+            println!("camera: adaptive quality {} -> {}", from.get(), to.get());
+        }
     }
 }
 
@@ -207,16 +229,20 @@ impl Shared {
             due = (due + period).max(Instant::now());
             sleep_until(due);
 
-            let (settings, drive) = {
+            let (settings, effective, drive) = {
                 let mut state = self.state();
-                (state.settings, state.drive.current(Instant::now()))
+                (
+                    state.settings,
+                    state.adaptive.effective(),
+                    state.drive.current(Instant::now()),
+                )
             };
             seq = seq.wrapping_add(1);
             let info = FrameInfo {
                 seq,
                 captured_us: self.now_us(),
             };
-            let jpeg = encode(&mut picture, &settings, info, drive);
+            let jpeg = encode(&mut picture, &settings, effective, info, drive);
 
             second.1 += 1;
             let elapsed = second.0.elapsed().as_secs_f32();
@@ -230,13 +256,21 @@ impl Shared {
     }
 }
 
-fn encode(picture: &mut Picture, settings: &Settings, info: FrameInfo, drive: Drive) -> Vec<u8> {
+fn encode(
+    picture: &mut Picture,
+    settings: &Settings,
+    effective: Quality,
+    info: FrameInfo,
+    drive: Drive,
+) -> Vec<u8> {
     let (width, height) = settings.size.dimensions();
     let rgb = picture.draw(settings, info, drive);
-    // Sensor scale 4..=40 to about 90..=40 of the usual JPEG scale.
-    let quality = 95 - u16::from(settings.quality.get()) * 11 / 8;
+    // Sensor scale 4..=40 to 91..=10 of the standard JPEG scale (4:2:0 chroma,
+    // matching hardware camera JPEG compression ratios under `--kbps`).
+    let quality = 100 - u16::from(effective.get()) * 9 / 4;
     let mut jpeg = Vec::new();
-    let encoder = Encoder::new(&mut jpeg, quality as u8);
+    let mut encoder = Encoder::new(&mut jpeg, quality as u8);
+    encoder.set_sampling_factor(SamplingFactor::R_4_2_0);
     encoder
         .encode(rgb, width, height, ColorType::Rgb)
         .expect("the buffer fits the size and a Vec takes all of it");

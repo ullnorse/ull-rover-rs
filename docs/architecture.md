@@ -18,7 +18,7 @@ The video worked but stopped now and then for 1 to 3 s; see
 
 | Crate here | Job |
 |---|---|
-| `crates/rover-link` | page, messages, send window, WebSocket and HTTP parsing; no I/O, no allocation |
+| `crates/rover-link` | page, messages, send window, AIMD adaptive JPEG quality, WebSocket and HTTP parsing; no I/O, no allocation |
 | `crates/rover-drive` | steering math |
 | `firmware` | the application on the ESP32: `ull-rover`, camera and driving, and `wheel-test`, the motors alone |
 | `tools/rover-mock` | the same server on a PC |
@@ -198,6 +198,19 @@ Viewers post settings; the camera task applies them, so a slow sensor bus holds
 up nobody. All viewers share the settings. If the sensor refuses one, the task
 takes it back, and it restarts the sensor after three seconds without a frame.
 
+While viewers are connected, `rover_link::AdaptiveQuality` adjusts an internal
+`effective` JPEG quantization scale above the user's chosen `target` (default
+`12`) up to `36` (`40` if `target > 36`) using AIMD feedback from `server.rs`
+(`skipped > 0`, `drain_ms > 50`, or `stuck_ms >= 80` steps `+6` with a `250 ms`
+cooldown; `1500 ms` of continuous clean delivery with `skipped == 0`,
+`drain_ms < 25`, and `stuck_ms == 0` recovers `-2` back toward `target`). The
+camera task writes `effective` live via a single SCCB register write
+(`0x4407` on OV3660) without stopping capture or dropping frames, while
+`Status.settings.quality` keeps reporting `target` so the browser's Compression
+slider never jumps under the user's thumb. Moving the slider resets both
+`target` and `effective` immediately, and when the last viewer disconnects
+`effective` resets to `target` so the next viewer starts crisp.
+
 The OV3660's picture arrives mirrored and upside down on this board, so the task
 inverts both settings for that sensor. The page's Mirror and Flip start from an
 upright picture.
@@ -241,10 +254,20 @@ which RFC 2131 allows (section 4.3.1, table 3: those options are not required).
 The aim is that the phone keeps mobile data for everything else and shows no
 sign-in page. An iPhone 13 kept its 5G connection while it showed the video.
 
-In this mode the page shows no signal strength: `esp-radio` does not report it
-for a phone that joined. With `home-wifi` it is the home network's signal at
-the rover. `ESP_RADIO_CONFIG_WIFI_MTU` is set to `1514` so the Ethernet-medium
-stack carries full 1500-byte IP packets (1460-byte TCP MSS).
+`ull-esp-platform` starts `esp-radio` directly in SoftAP mode via
+`ControllerConfig::with_initial_config` (avoiding a station-first boot and mode
+restart), sets `dtim_period = 1` (halving phone Wi-Fi power-save wakeup spikes
+from 204.8 ms to 102.4 ms), locks 2.4 GHz bandwidth to `20 MHz` (`HT20` for
++3 dB SNR margin and fewer adjacent-channel collisions), and caps transmit power
+via compile-time `ROVER_WIFI_TX_POWER_QDBM` (`8..=80` in 0.25 dBm steps, default
+`68` = 17.00 dBm, applied in both SoftAP and `home-wifi` station modes).
+
+In SoftAP mode `network::signal()` queries `esp_wifi_ap_get_sta_list`
+(`ull_esp_platform::wifi::access_point_rssi_dbm`) and reports the weakest
+associated phone's non-zero RSSI in dBm so the page lights up its live `signal`
+readout whenever a client is joined. With `home-wifi` it reports the home
+network's signal at the rover. `ESP_RADIO_CONFIG_WIFI_MTU` is set to `1514` so
+the Ethernet-medium stack carries full 1500-byte IP packets (1460-byte TCP MSS).
 
 ### Memory
 
@@ -254,11 +277,11 @@ From the linked image (`opt-level = 2`, with `rover-link`, `smoltcp`, and
 | Internal RAM | Bytes |
 |---|---|
 | Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 69,920 |
-| Static data without the ring, primary TX buffer and heap | 51,928 |
+| Static data without the ring, primary TX buffer and heap | 52,152 |
 | Camera DMA ring | 32,832 |
 | Worker 0 primary TCP TX buffer (`.bss`) | 24,576 |
 | Heap, two regions (64 KiB `.bss` + 96 KiB reclaimed `dram2`) | 163,840 |
-| Main stack (`.stack`) | 21,736 |
+| Main stack (`.stack`) | 21,512 |
 
 Workers `0` and `1` (matching the 2-viewer limit) keep `24 KiB` TX and `2 KiB`
 RX buffers in internal SRAM so JPEG copies and TCP checksums/retransmits avoid
@@ -271,8 +294,8 @@ The rest of the internal heap is for Wi-Fi. By `esp-radio`'s defaults that is
 1.6 KB each, plus the driver's own state and task stacks. After the `28 KiB`
 primary socket allocation, about `82 KiB` of internal heap remain free when
 idle on hardware (`129 KiB` in `jumperwire hil`), and the observed main-stack
-peak is under `6.1 KB` (`4,672 B` in `jumperwire hil`, leaving > 4.6× headroom
-inside the `21,736 B` stack). `observe()` samples `heap::free_internal()` at
+peak is under `6.1 KB` (`4,560 B` in `jumperwire hil`, leaving > 4.7× headroom
+inside the `21,512 B` stack). `observe()` samples `heap::free_internal()` at
 most once every 250 ms per viewer so critical-section heap walks do not mask
 camera DMA interrupts on every TCP wakeup.
 

@@ -61,6 +61,7 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
     let mut out = SlowWriter::new(stream, link);
     let mut window = SendWindow::<WINDOW>::new();
     let mut next_status = Instant::now();
+    let mut last_sent: Option<u32> = None;
     loop {
         match inbox.recv_timeout(POLL) {
             Ok((arrived, event)) => {
@@ -95,8 +96,13 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
         if let Some(frame) = viewer.newest()
             && window.send(frame.info.seq)
         {
+            let start = Instant::now();
             out.write_all(&ws::frame_head(frame.info, frame.jpeg.len()))?;
             out.write_all(&frame.jpeg)?;
+            let drain_ms = u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let skipped = last_sent.map_or(0, |last| frame.info.seq.wrapping_sub(last) - 1);
+            last_sent = Some(frame.info.seq);
+            viewer.observe_delivery(skipped, drain_ms);
         }
     }
 }

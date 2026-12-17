@@ -10,7 +10,7 @@ use embassy_sync::blocking_mutex::CriticalSectionMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, TimeoutError, Timer, with_timeout};
-use rover_link::{FrameSize, Setting, Settings};
+use rover_link::{AdaptiveQuality, FrameSize, Quality, Setting, Settings};
 use ull_esp_board_esp32_cam::{self as board, BoardError, CameraParts, Led, Power, Sensor};
 use ull_esp_platform::camera::{Camera as Capture, Frame};
 
@@ -28,10 +28,16 @@ const POWER_OFF: Duration = Duration::from_millis(50);
 /// hundred register writes at 100 kHz.
 const SENSOR_WAIT: Duration = Duration::from_secs(3);
 
+#[derive(Copy, Clone)]
+struct Control {
+    wanted: Settings,
+    adaptive: AdaptiveQuality,
+}
+
 /// What the rest of the firmware sees of the camera.
 pub struct Camera {
     capture: Capture,
-    wanted: CriticalSectionMutex<Cell<Settings>>,
+    control: CriticalSectionMutex<Cell<Control>>,
     changed: Signal<CriticalSectionRawMutex, ()>,
     fps_x10: AtomicU16,
 }
@@ -44,17 +50,46 @@ impl Camera {
 
     /// Posts a change; the camera task applies it.
     pub fn set(&self, setting: Setting) {
-        self.wanted.lock(|wanted| {
-            let mut settings = wanted.get();
-            settings.apply(setting);
-            wanted.set(settings);
+        self.control.lock(|cell| {
+            let mut control = cell.get();
+            control.wanted.apply(setting);
+            if let Setting::Quality(quality) = setting {
+                control.adaptive.set_target(quality);
+            }
+            cell.set(control);
         });
         self.changed.signal(());
     }
 
-    /// The settings asked for. One the sensor refuses is taken back.
+    /// Feeds frame delivery metrics into [`AdaptiveQuality`] and wakes the
+    /// camera task only when the effective sensor quality changes.
+    pub fn observe_delivery(
+        &self,
+        skipped: u32,
+        drain_ms: u32,
+        stuck_ms: u32,
+        viewers_active: bool,
+    ) {
+        let now_ms = Instant::now().as_millis();
+        let changed = self.control.lock(|cell| {
+            let mut control = cell.get();
+            let changed = control
+                .adaptive
+                .observe(now_ms, skipped, drain_ms, stuck_ms, viewers_active)
+                .is_some();
+            cell.set(control);
+            changed
+        });
+        if changed {
+            self.changed.signal(());
+        }
+    }
+
+    /// The settings asked for (`quality` stays the user's target so the
+    /// browser's slider never jumps while adaptive quality works). One the
+    /// sensor refuses is taken back.
     pub fn settings(&self) -> Settings {
-        self.wanted.lock(Cell::get)
+        self.control.lock(|cell| cell.get().wanted)
     }
 
     /// Frames per second the sensor delivers, in tenths; 0 until measured.
@@ -102,6 +137,7 @@ pub struct Driver {
     power: Power,
     flash: Led,
     applied: Settings,
+    applied_target: Quality,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -124,9 +160,13 @@ pub async fn start(parts: CameraParts, flash: Led) -> Result<(Camera, Driver), B
         running.sensor.name(),
         settings.quality.get()
     );
+    let control = Control {
+        wanted: settings,
+        adaptive: AdaptiveQuality::new(settings.quality),
+    };
     let camera = Camera {
         capture: running.capture,
-        wanted: CriticalSectionMutex::new(Cell::new(settings)),
+        control: CriticalSectionMutex::new(Cell::new(control)),
         changed: Signal::new(),
         fps_x10: AtomicU16::new(0),
     };
@@ -135,6 +175,7 @@ pub async fn start(parts: CameraParts, flash: Led) -> Result<(Camera, Driver), B
         power: running.power,
         flash,
         applied: settings,
+        applied_target: settings.quality,
     };
     Ok((camera, driver))
 }
@@ -168,19 +209,48 @@ pub async fn task(camera: &'static Camera, mut driver: Driver) {
 }
 
 impl Driver {
-    /// Brings the sensor to the settings asked for.
+    /// Brings the sensor to the settings asked for and the live effective
+    /// quality chosen by [`AdaptiveQuality`].
     async fn follow(&mut self, camera: &Camera) {
-        let wanted = camera.settings();
-        if let Err(fault) = self.apply(&camera.capture, wanted).await {
-            log::warn!("camera: cannot apply {wanted:?}: {fault}");
-            // Unless something newer was asked for meanwhile.
-            camera.wanted.lock(|settings| {
-                if settings.get() == wanted {
-                    settings.set(self.applied);
+        let (wanted, effective) = camera.control.lock(|cell| {
+            let control = cell.get();
+            (control.wanted, control.adaptive.effective())
+        });
+        let desired = Settings {
+            quality: effective,
+            ..wanted
+        };
+        let user_quality_changed = wanted.quality != self.applied_target;
+        let prev_quality = self.applied.quality;
+        match self.apply(&camera.capture, desired).await {
+            Ok(()) => {
+                self.applied_target = wanted.quality;
+                if !user_quality_changed && self.applied.quality != prev_quality {
+                    log::info!(
+                        "camera: adaptive quality {} -> {}",
+                        prev_quality.get(),
+                        self.applied.quality.get()
+                    );
                 }
-            });
-            // Part of the change may be in the sensor.
-            self.restart(camera).await;
+            }
+            Err(fault) => {
+                log::warn!("camera: cannot apply {desired:?}: {fault}");
+                // Unless something newer was asked for meanwhile.
+                let rollback = Settings {
+                    quality: self.applied_target,
+                    ..self.applied
+                };
+                camera.control.lock(|cell| {
+                    let mut control = cell.get();
+                    if control.wanted == wanted {
+                        control.wanted = rollback;
+                        control.adaptive.set_target(self.applied_target);
+                        cell.set(control);
+                    }
+                });
+                // Part of the change may be in the sensor.
+                self.restart(camera).await;
+            }
         }
     }
 
