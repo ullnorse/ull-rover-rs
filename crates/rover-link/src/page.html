@@ -353,7 +353,7 @@ const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
 const DRIVE_REPEAT_MS = 120;
 
 const $ = id => document.getElementById(id);
-const picture = $('picture').getContext('2d', { alpha: false });
+const picture = $('picture').getContext('2d', { alpha: false, desynchronized: true });
 const keys = [[MIRROR, $('mirror')], [FLIP, $('flip')], [FLASH, $('flash')]];
 const radios = [...document.querySelectorAll('#sizes input')];
 
@@ -376,6 +376,7 @@ function connect() {
     if (ws !== socket) return;
     heardAt = performance.now();
     clock = null;
+    pings.clear();
     ping();
   };
   ws.onmessage = e => { if (ws === socket && e.data instanceof ArrayBuffer) receive(e.data); };
@@ -391,6 +392,7 @@ function lose() {
   else failed = true;
   connected = false;
   waiting = decoding = null;
+  pings.clear();
   drawn = [];
   lastSeq = null;
   $('controls').disabled = true;
@@ -400,15 +402,16 @@ function lose() {
   show();
 }
 
+const outBuf = new ArrayBuffer(8), outView = new DataView(outBuf);
+
 function send(bytes) {
   if (socket && socket.readyState === WebSocket.OPEN) socket.send(bytes);
 }
 
 function sendNumber(kind, value) {
-  const dv = new DataView(new ArrayBuffer(8));
-  dv.setUint8(0, kind);
-  dv.setUint32(4, value, true);
-  send(dv.buffer);
+  outView.setUint32(0, kind, true);
+  outView.setUint32(4, value, true);
+  send(outBuf);
 }
 
 function receive(buffer) {
@@ -434,19 +437,27 @@ function receive(buffer) {
 
 // ---- Clock: which page time is a device time?
 
-let clock = null, connectedAt = 0;
+let clock = null, connectedAt = 0, pingSeq = 0;
+const pings = new Map();
 
 const deviceMs = dv => (dv.getUint32(8, true) + dv.getUint32(12, true) * 2 ** 32) / 1000;
 
 function ping() {
   pingAt = performance.now();
-  sendNumber(PING, Math.round(pingAt) >>> 0);
+  const token = (pingSeq = (pingSeq + 1) >>> 0);
+  if (pings.size >= 16) pings.delete(pings.keys().next().value);
+  pings.set(token, pingAt);
+  sendNumber(PING, token);
 }
 
 // The error of one sample is at most half its round trip. Keep the quickest
 // sample; its worth fades by 0.1 ms per second, as both clocks drift.
 function pong(dv, now) {
-  const trip = (Math.round(now) - dv.getUint32(4, true)) >>> 0;
+  const token = dv.getUint32(4, true);
+  const sentAt = pings.get(token);
+  if (sentAt === undefined) return;
+  pings.delete(token);
+  const trip = Math.max(0, now - sentAt);
   if (!clock || trip <= clock.trip + (now - clock.at) * 1e-4) {
     clock = { trip, at: now, offset: deviceMs(dv) - (now - trip / 2) };
   }
@@ -706,11 +717,10 @@ $('tab-drive').addEventListener('click', () => setMode('drive'));
 $('tab-camera').addEventListener('click', () => setMode('camera'));
 
 function sendDrive(throttle, turn) {
-  const dv = new DataView(new ArrayBuffer(8));
-  dv.setUint8(0, DRIVE);
-  dv.setInt16(4, throttle, true);
-  dv.setInt16(6, turn, true);
-  send(dv.buffer);
+  outView.setUint32(0, DRIVE, true);
+  outView.setInt16(4, throttle, true);
+  outView.setInt16(6, turn, true);
+  send(outBuf);
 }
 
 function paintPad(dy, dx) {

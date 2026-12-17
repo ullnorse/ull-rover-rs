@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rover_link::http::{self, PageHead, Request};
 use rover_link::ws::{self, Event};
-use rover_link::{CLIENT_SILENCE_MS, ClientMessage, PAGE, STATUS_INTERVAL_MS, SendWindow, WINDOW};
+use rover_link::{CLIENT_SILENCE_MS, ClientMessage, STATUS_INTERVAL_MS, SendWindow, WINDOW};
 
 use crate::camera::Camera;
 use crate::link::{LinkConfig, SlowWriter, sleep_until};
@@ -35,7 +35,11 @@ pub fn serve(mut stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Re
         head.extend_from_slice(&chunk[..count]);
     };
     match request {
-        Request::Page => write!(stream, "{PageHead}{PAGE}"),
+        Request::Page { gzip } => {
+            let head = PageHead { gzip };
+            write!(stream, "{head}")?;
+            stream.write_all(head.body())
+        }
         Request::Refuse(response) => stream.write_all(response.as_bytes()),
         Request::Upgrade(response) => {
             stream.write_all(response.as_bytes())?;

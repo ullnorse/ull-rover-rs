@@ -24,6 +24,9 @@ pub use window::SendWindow;
 /// The viewer: one HTML file that loads nothing else.
 pub const PAGE: &str = include_str!("page.html");
 
+/// [`PAGE`], compressed with gzip at build time.
+pub const PAGE_GZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html.gz"));
+
 /// Frames on their way to one browser at most. Two keep the link busy while
 /// an acknowledgement travels back; more would only add latency.
 pub const WINDOW: usize = 2;

@@ -102,6 +102,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Receiver {
     buf: [u8; 2 * MAX_FRAME],
+    pos: usize,
     len: usize,
 }
 
@@ -116,6 +117,7 @@ impl Receiver {
     pub const fn new() -> Self {
         Self {
             buf: [0; 2 * MAX_FRAME],
+            pos: 0,
             len: 0,
         }
     }
@@ -123,6 +125,14 @@ impl Receiver {
     /// Free space to read into. Never empty once `next` has returned `None`.
     #[must_use]
     pub fn space(&mut self) -> &mut [u8] {
+        if self.pos == self.len {
+            self.pos = 0;
+            self.len = 0;
+        } else if self.pos > 0 && self.buf.len() - self.len < MAX_FRAME {
+            self.buf.copy_within(self.pos..self.len, 0);
+            self.len -= self.pos;
+            self.pos = 0;
+        }
         &mut self.buf[self.len..]
     }
 
@@ -140,28 +150,32 @@ impl Receiver {
     #[expect(clippy::should_implement_trait, reason = "it fails and it waits")]
     pub fn next(&mut self) -> Result<Option<Event>, Error> {
         loop {
-            let (header, start) = match FrameHeader::deserialize(&self.buf[..self.len]) {
+            let unread = &self.buf[self.pos..self.len];
+            let (header, start) = match FrameHeader::deserialize(unread) {
                 Ok(parsed) => parsed,
                 Err(edge_ws::Error::Incomplete(_)) => return Ok(None),
                 Err(_) => return Err(Error::Header),
             };
-            if header.mask_key.is_none() {
+            let Some(mask_key) = header.mask_key else {
                 return Err(Error::Unmasked);
-            }
+            };
             let payload_len = usize::try_from(header.payload_len)
                 .ok()
                 .filter(|&len| len <= MAX_PAYLOAD)
                 .ok_or(Error::TooLong)?;
             let end = start + payload_len;
-            if end > self.len {
+            if end > unread.len() {
                 return Ok(None);
             }
-            let mut payload = [0; MAX_PAYLOAD];
-            let payload = &mut payload[..payload_len];
-            payload.copy_from_slice(&self.buf[start..end]);
-            header.mask(payload, 0);
-            self.buf.copy_within(end..self.len, 0);
-            self.len -= end;
+            let payload_start = self.pos + start;
+            let payload_end = self.pos + end;
+            self.pos = payload_end;
+            if self.pos == self.len {
+                self.pos = 0;
+                self.len = 0;
+            }
+            let payload = &mut self.buf[payload_start..payload_end];
+            unmask_in_place(payload, mask_key);
 
             let reply = |kind, body: &[u8]| Packet::new(kind, body, body.len() as u64);
             match header.frame_type {
@@ -184,6 +198,18 @@ impl Receiver {
                 }
             }
         }
+    }
+}
+
+fn unmask_in_place(payload: &mut [u8], mask_key: u32) {
+    let mask_bytes = mask_key.to_be_bytes();
+    let mask_word = u32::from_ne_bytes(mask_bytes);
+    let (chunks, tail) = payload.as_chunks_mut::<4>();
+    for chunk in chunks {
+        *chunk = (u32::from_ne_bytes(*chunk) ^ mask_word).to_ne_bytes();
+    }
+    for (byte, mask) in tail.iter_mut().zip(mask_bytes) {
+        *byte ^= mask;
     }
 }
 
@@ -329,6 +355,62 @@ mod tests {
             panic!("no close");
         };
         assert_eq!(*close, [0x88, 2, 0x03, 0xe9]);
+    }
+
+    #[test]
+    fn pipelined_and_partial_frames_advance_and_compact_cursor() {
+        // Fill a single read with many pipelined frames plus a partial trailing frame,
+        // repeated across hundreds of reads to exercise cursor advance, reset, and tail compaction.
+        let batch = [
+            ClientMessage::Drive {
+                throttle: 800,
+                turn: 0,
+            },
+            ClientMessage::Ack { seq: 41 },
+            ClientMessage::Ping { token: 99 },
+            ClientMessage::Set(Setting::Flash(true)),
+            ClientMessage::Drive {
+                throttle: 0,
+                turn: 0,
+            },
+        ];
+        let mut wire = Vec::new();
+        for round in 0..40_u32 {
+            for &msg in &batch {
+                wire.extend(message_frame(msg));
+            }
+            // Add a WS Ping with variable payload (0..=125 bytes) to test all 4-byte tail alignments 0..4.
+            let len = (round as usize * 17) % (MAX_PAYLOAD + 1);
+            let ping_body: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37)).collect();
+            wire.extend(client_frame(0x89, &ping_body));
+        }
+
+        for chunk_size in [7, 19, 64, 131, 200] {
+            let mut receiver = Receiver::new();
+            let mut cursor = 0;
+            let mut msgs = 0_usize;
+            let mut pongs = 0_usize;
+            while cursor < wire.len() {
+                let space = receiver.space();
+                assert!(!space.is_empty());
+                let take = space.len().min(chunk_size).min(wire.len() - cursor);
+                space[..take].copy_from_slice(&wire[cursor..cursor + take]);
+                receiver.advance(take);
+                cursor += take;
+                while let Some(event) = receiver.next().expect("valid stream") {
+                    match event {
+                        Event::Message(_) => msgs += 1,
+                        Event::Reply(pkt) => {
+                            assert_eq!(pkt[0], 0x8a);
+                            pongs += 1;
+                        }
+                        Event::Close(_) => panic!("unexpected close"),
+                    }
+                }
+            }
+            assert_eq!(msgs, 40 * batch.len(), "chunk {chunk_size}");
+            assert_eq!(pongs, 40, "chunk {chunk_size}");
+        }
     }
 
     #[test]

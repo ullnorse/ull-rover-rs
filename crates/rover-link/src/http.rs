@@ -12,8 +12,8 @@ pub const MAX_HEAD: usize = 2048;
 /// What to answer.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Request {
-    /// [`PageHead`], then [`PAGE`](crate::PAGE), then close.
-    Page,
+    /// [`PageHead`] and its [`body`](PageHead::body), then close.
+    Page { gzip: bool },
     /// Write this, then speak WebSocket.
     Upgrade(Upgrade),
     /// Write this, then close.
@@ -38,10 +38,37 @@ pub fn parse(bytes: &[u8]) -> Option<Request> {
     }
     let path = request.path.unwrap_or_default().split('?').next();
     Some(match (request.method, path) {
-        (Some("GET"), Some("/")) => Request::Page,
+        (Some("GET"), Some("/")) => Request::Page {
+            gzip: accepts_gzip(request.headers),
+        },
         (Some("GET"), Some(SOCKET_PATH)) => upgrade(request.headers),
         _ => Request::Refuse(NOT_FOUND),
     })
+}
+
+fn accepts_gzip(headers: &[httparse::Header<'_>]) -> bool {
+    headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
+        .flat_map(|h| h.value.split(|&b| b == b','))
+        .any(|item| {
+            let mut parts = item.split(|&b| b == b';');
+            let Some(coding) = parts.next() else {
+                return false;
+            };
+            coding.trim_ascii().eq_ignore_ascii_case(b"gzip") && !parts.any(q_is_zero)
+        })
+}
+
+fn q_is_zero(param: &[u8]) -> bool {
+    let param = param.trim_ascii();
+    let Some(rest) = param
+        .strip_prefix(b"q=")
+        .or_else(|| param.strip_prefix(b"Q="))
+    else {
+        return false;
+    };
+    !rest.is_empty() && rest.iter().all(|&b| b == b'0' || b == b'.')
 }
 
 fn upgrade(headers: &[httparse::Header<'_>]) -> Request {
@@ -67,17 +94,37 @@ fn upgrade(headers: &[httparse::Header<'_>]) -> Request {
     }
 }
 
-/// The response head in front of [`PAGE`](crate::PAGE).
-#[derive(Debug, Copy, Clone, Default)]
-pub struct PageHead;
+/// The response head in front of [`PAGE`](crate::PAGE) or
+/// [`PAGE_GZIP`](crate::PAGE_GZIP).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct PageHead {
+    pub gzip: bool,
+}
+
+impl PageHead {
+    /// The body matching this response head.
+    #[must_use]
+    pub const fn body(self) -> &'static [u8] {
+        if self.gzip {
+            crate::PAGE_GZIP
+        } else {
+            crate::PAGE.as_bytes()
+        }
+    }
+}
 
 impl core::fmt::Display for PageHead {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let encoding = if self.gzip {
+            "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
+        } else {
+            "Vary: Accept-Encoding\r\n"
+        };
         write!(
             f,
             "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-             Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            crate::PAGE.len()
+             {encoding}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            self.body().len()
         )
     }
 }
@@ -181,18 +228,51 @@ mod tests {
     #[test]
     fn routes() {
         let get = |line: &str| parse(std::format!("{line}\r\n\r\n").as_bytes());
-        assert_eq!(get("GET / HTTP/1.1"), Some(Request::Page));
-        assert_eq!(get("GET /?v=2 HTTP/1.1"), Some(Request::Page));
+        assert_eq!(get("GET / HTTP/1.1"), Some(Request::Page { gzip: false }));
+        assert_eq!(
+            get("GET /?v=2 HTTP/1.1"),
+            Some(Request::Page { gzip: false })
+        );
         assert_eq!(
             get("GET /favicon.ico HTTP/1.1"),
             Some(Request::Refuse(NOT_FOUND))
         );
         assert_eq!(get("POST / HTTP/1.1"), Some(Request::Refuse(NOT_FOUND)));
         assert_eq!(get("\x16\x03\x01"), Some(Request::Refuse(BAD_REQUEST)));
-        assert!(
-            PageHead
-                .to_string()
-                .contains(&std::format!("Length: {}\r\n", crate::PAGE.len()))
+        let raw_head = PageHead { gzip: false }.to_string();
+        assert!(raw_head.contains(&std::format!("Content-Length: {}\r\n", crate::PAGE.len())));
+        assert!(!raw_head.contains("Content-Encoding: gzip"));
+    }
+
+    #[test]
+    fn gzip_negotiation_and_payload() {
+        let get = |enc: &str| {
+            parse(std::format!("GET / HTTP/1.1\r\nAccept-Encoding: {enc}\r\n\r\n").as_bytes())
+        };
+        assert_eq!(get("gzip"), Some(Request::Page { gzip: true }));
+        assert_eq!(get("br, GZIP, deflate"), Some(Request::Page { gzip: true }));
+        assert_eq!(
+            get("deflate, gzip;q=0.8"),
+            Some(Request::Page { gzip: true })
         );
+        assert_eq!(get("gzip;q=0"), Some(Request::Page { gzip: false }));
+        assert_eq!(get("gzip; q=0.000"), Some(Request::Page { gzip: false }));
+        assert_eq!(get("br, deflate"), Some(Request::Page { gzip: false }));
+        assert_eq!(get("x-gzip"), Some(Request::Page { gzip: false }));
+
+        let head = PageHead { gzip: true }.to_string();
+        assert!(head.contains("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"));
+        assert!(
+            head.contains(&std::format!(
+                "Content-Length: {}\r\n",
+                crate::PAGE_GZIP.len()
+            ))
+        );
+        assert!(crate::PAGE_GZIP.len() < crate::PAGE.len() / 2);
+        assert_eq!(&crate::PAGE_GZIP[..2], &[0x1f, 0x8b]);
+        let trailer: [u8; 4] = crate::PAGE_GZIP[crate::PAGE_GZIP.len() - 4..]
+            .try_into()
+            .expect("gzip trailer");
+        assert_eq!(u32::from_le_bytes(trailer) as usize, crate::PAGE.len());
     }
 }

@@ -61,6 +61,19 @@ impl Recovery {
         }
         due
     }
+
+    /// When [`probe`](Self::probe) will next become true if nothing is
+    /// confirmed meanwhile; `None` while the send buffer is empty.
+    #[must_use]
+    pub const fn next_probe_ms(&self) -> Option<u64> {
+        if self.queued == 0 {
+            None
+        } else if self.progress_ms >= self.probed_ms {
+            Some(self.progress_ms + Self::WAIT_MS)
+        } else {
+            Some(self.probed_ms + Self::WAIT_MS)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +111,8 @@ mod tests {
         recovery.wrote(2000, 3);
         assert!(!recovery.observe(2000, 13));
         assert_eq!(recovery.stuck_ms(2000), 1000);
+        assert_eq!(recovery.next_probe_ms(), Some(2000));
         assert!(recovery.probe(2000));
+        assert_eq!(recovery.next_probe_ms(), Some(2100));
     }
 }
