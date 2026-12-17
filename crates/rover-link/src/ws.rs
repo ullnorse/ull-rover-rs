@@ -3,13 +3,50 @@
 
 use edge_ws::{FrameHeader, FrameType};
 
-use crate::message::{ClientMessage, DecodeError, FrameInfo};
+use crate::message::{ClientMessage, DecodeError, FrameInfo, STREAM_ABORTED, STREAM_VALID};
 
 /// Payload limit for what a client sends. It is also the RFC's limit for
 /// control frames, and no client message comes near it.
 const MAX_PAYLOAD: usize = 125;
 /// Header, mask and payload of the longest accepted frame.
 const MAX_FRAME: usize = 2 + 4 + MAX_PAYLOAD;
+/// Longest WebSocket frame header (10 bytes) plus 16-byte `FrameInfo`.
+const MAX_HEAD: usize = 10 + FrameInfo::LEN;
+
+/// A frame header (and optional [`FrameInfo`] prefix) to write ahead of a JPEG
+/// slice or fragment; dereferences to its bytes.
+#[derive(Debug, Copy, Clone)]
+pub struct Head {
+    bytes: [u8; MAX_HEAD],
+    len: u8,
+}
+
+impl Head {
+    fn new(kind: FrameType, prefix: &[u8], payload_len: u64) -> Self {
+        let mut bytes = [0; MAX_HEAD];
+        let header = FrameHeader {
+            frame_type: kind,
+            payload_len,
+            mask_key: None,
+        };
+        let start = header.serialize(&mut bytes).unwrap_or(0);
+        let len = bytes.len().min(start + prefix.len());
+        bytes[start..len].copy_from_slice(&prefix[..len - start]);
+        #[expect(clippy::cast_possible_truncation, reason = "MAX_HEAD is 26 bytes")]
+        Self {
+            bytes,
+            len: len as u8,
+        }
+    }
+}
+
+impl core::ops::Deref for Head {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
 
 /// A complete frame to write to the socket; dereferences to its bytes.
 #[derive(Debug, Clone)]
@@ -47,11 +84,44 @@ impl core::ops::Deref for Packet {
 /// so it can go between two messages just to have something on the way.
 pub const FILLER: [u8; 2] = [0x8A, 0];
 
-/// The bytes to write before `jpeg_len` bytes of JPEG.
+/// 1-byte validity trailer appended at the end of a completed `0x04` stream
+/// frame (`FIN=1, opcode=Continue`).
+pub const STREAM_VALID_TRAILER: [u8; 1] = [STREAM_VALID];
+
+/// Complete final fragment (`FIN=1, opcode=Continue`, 1-byte payload `0x01`)
+/// terminating an aborted `0x04` stream frame cleanly so the WebSocket remains
+/// valid for subsequent messages.
+pub const STREAM_ABORT_FINAL: [u8; 3] = [0x80, 0x01, STREAM_ABORTED];
+
+/// The bytes to write before `jpeg_len` bytes of JPEG (`0x01` unfragmented).
 #[must_use]
-pub fn frame_head(info: FrameInfo, jpeg_len: usize) -> Packet {
+pub fn frame_head(info: FrameInfo, jpeg_len: usize) -> Head {
     let payload_len = FrameInfo::LEN as u64 + jpeg_len as u64;
-    Packet::new(FrameType::Binary(false), &info.encode(), payload_len)
+    Head::new(FrameType::Binary(false), &info.encode(), payload_len)
+}
+
+/// First RFC 6455 fragment header + 16-byte `0x04` `FrameInfo` prefix
+/// (`FIN=0, opcode=Binary (0x02)`) to write before the initial `chunk_len`
+/// JPEG bytes.
+#[must_use]
+pub fn stream_start_head(info: FrameInfo, chunk_len: usize) -> Head {
+    let payload_len = FrameInfo::LEN as u64 + chunk_len as u64;
+    Head::new(FrameType::Binary(true), &info.encode_stream(), payload_len)
+}
+
+/// Middle RFC 6455 continuation fragment header (`FIN=0, opcode=Continue (0x00)`)
+/// to write before `chunk_len` middle JPEG bytes.
+#[must_use]
+pub fn stream_chunk_head(chunk_len: usize) -> Head {
+    Head::new(FrameType::Continue(false), &[], chunk_len as u64)
+}
+
+/// Final RFC 6455 continuation fragment header (`FIN=1, opcode=Continue (0x00)`)
+/// to write before `tail_len` remaining JPEG bytes plus the 1-byte validity
+/// trailer ([`STREAM_VALID_TRAILER`] or `[STREAM_ABORTED]`).
+#[must_use]
+pub fn stream_end_head(tail_len: usize) -> Head {
+    Head::new(FrameType::Continue(true), &[], tail_len as u64 + 1)
 }
 
 /// A status message.
@@ -451,5 +521,146 @@ mod tests {
                 Ok(ServerMessage::Frame(info, &wire[wire.len() - jpeg_len..]))
             );
         }
+    }
+
+    /// Reassembles server-to-client RFC 6455 frames from `wire` and asserts
+    /// strict non-interleaving of data frames between `FIN=0` and `FIN=1`.
+    fn reassemble_server_messages(mut wire: &[u8]) -> Vec<Vec<u8>> {
+        let mut messages = Vec::new();
+        let mut partial: Option<Vec<u8>> = None;
+        while !wire.is_empty() {
+            let first_byte = wire[0];
+            let fin = first_byte & 0x80 != 0;
+            let opcode = first_byte & 0x0F;
+            let (header, start) = FrameHeader::deserialize(wire).expect("valid server frame");
+            assert!(header.mask_key.is_none(), "server frames are unmasked");
+            let end = start + header.payload_len as usize;
+            let payload = &wire[start..end];
+            wire = &wire[end..];
+
+            match opcode {
+                0x02 => {
+                    assert!(
+                        partial.is_none(),
+                        "RFC 6455 violation: Binary frame interleaved inside fragmented message"
+                    );
+                    if fin {
+                        messages.push(payload.to_vec());
+                    } else {
+                        assert_eq!(header.frame_type, FrameType::Binary(true));
+                        partial = Some(payload.to_vec());
+                    }
+                }
+                0x00 => {
+                    let buf = partial
+                        .as_mut()
+                        .expect("Continue frame without open fragmented message");
+                    buf.extend_from_slice(payload);
+                    if fin {
+                        assert_eq!(header.frame_type, FrameType::Continue(true));
+                        messages.push(partial.take().unwrap());
+                    } else {
+                        assert_eq!(header.frame_type, FrameType::Continue(false));
+                    }
+                }
+                0x08..=0x0A => {
+                    assert!(fin, "control frames must have FIN=1");
+                }
+                other => panic!("unexpected opcode {other:#x}"),
+            }
+        }
+        assert!(partial.is_none(), "unterminated fragmented message");
+        messages
+    }
+
+    #[test]
+    fn cut_through_stream_fragments_reassemble_with_valid_and_abort_trailers() {
+        let info = FrameInfo {
+            seq: 42,
+            captured_us: 123_456_789,
+        };
+        let jpeg: Vec<u8> = (0..18_500_usize)
+            .map(|i| match i {
+                0 => 0xFF,
+                1 => 0xD8,
+                18_498 => 0xFF,
+                18_499 => 0xD9,
+                _ => ((i * 31 + 7) % 250 + 1) as u8,
+            })
+            .collect();
+
+        // Exercise 7-bit (<=125), 16-bit (4096..16384), and 0-byte tail fragment headers,
+        // followed (after FIN=1) by deferred Status and Pong messages.
+        let (c0, rest) = jpeg.split_at(4_096);
+        let (c1, tail) = rest.split_at(12_288);
+
+        let mut wire = Vec::new();
+        let h0 = stream_start_head(info, c0.len());
+        assert_eq!(h0[0], 0x02, "first fragment must be FIN=0, opcode=Binary");
+        wire.extend_from_slice(&h0);
+        wire.extend_from_slice(c0);
+
+        let h1 = stream_chunk_head(c1.len());
+        assert_eq!(h1[0], 0x00, "middle fragment must be FIN=0, opcode=Continue");
+        wire.extend_from_slice(&h1);
+        wire.extend_from_slice(c1);
+
+        let h2 = stream_end_head(tail.len());
+        assert_eq!(h2[0], 0x80, "final fragment must be FIN=1, opcode=Continue");
+        wire.extend_from_slice(&h2);
+        wire.extend_from_slice(tail);
+        wire.extend_from_slice(&STREAM_VALID_TRAILER);
+
+        // Deferred Pong & Status written strictly AFTER FIN=1.
+        wire.extend_from_slice(&pong(7, 500));
+        wire.extend_from_slice(&status(crate::Status {
+            capture_fps_x10: 270,
+            rssi: Some(-55),
+            settings: crate::Settings::default(),
+        }));
+
+        // Followed by an aborted cut-through stream frame terminated with STREAM_ABORT_FINAL,
+        // and then a normal 0x01 completed frame.
+        let abort_info = FrameInfo {
+            seq: 43,
+            captured_us: 123_500_000,
+        };
+        wire.extend_from_slice(&stream_start_head(abort_info, 100));
+        wire.extend_from_slice(&jpeg[..100]);
+        assert_eq!(STREAM_ABORT_FINAL, [0x80, 0x01, 0x01]);
+        wire.extend_from_slice(&STREAM_ABORT_FINAL);
+
+        let next_info = FrameInfo {
+            seq: 44,
+            captured_us: 123_540_000,
+        };
+        wire.extend_from_slice(&frame_head(next_info, 4));
+        wire.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xD9]);
+
+        let msgs = reassemble_server_messages(&wire);
+        assert_eq!(msgs.len(), 5);
+        assert_eq!(
+            ServerMessage::decode(&msgs[0]),
+            Ok(ServerMessage::StreamFrame(info, Some(&jpeg)))
+        );
+        assert_eq!(
+            ServerMessage::decode(&msgs[1]),
+            Ok(ServerMessage::Pong {
+                token: 7,
+                device_us: 500
+            })
+        );
+        assert!(matches!(
+            ServerMessage::decode(&msgs[2]),
+            Ok(ServerMessage::Status(_))
+        ));
+        assert_eq!(
+            ServerMessage::decode(&msgs[3]),
+            Ok(ServerMessage::StreamFrame(abort_info, None))
+        );
+        assert_eq!(
+            ServerMessage::decode(&msgs[4]),
+            Ok(ServerMessage::Frame(next_info, &[0xFF, 0xD8, 0xFF, 0xD9]))
+        );
     }
 }

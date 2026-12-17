@@ -15,7 +15,7 @@ use esp_hal::system::Cpu;
 use rover_link::{AdaptiveQuality, FrameSize, Quality, Setting, Settings};
 use static_cell::StaticCell;
 use ull_esp_board_esp32_cam::{self as board, BoardError, CameraParts, Led, Power, Sensor};
-use ull_esp_platform::camera::{Camera as Capture, Frame};
+use ull_esp_platform::camera::{Camera as Capture, Frame, StreamFrame};
 
 use crate::StartError;
 
@@ -42,9 +42,20 @@ struct Control {
     adaptive: AdaptiveQuality,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum Wanted {
+    Completed(Option<u32>),
+    Stream(Option<u32>),
+}
+
+enum Ready {
+    Completed(Frame<'static>),
+    Stream(StreamFrame<'static>),
+}
+
 struct ReaderSlot {
-    wanted: Option<Option<u32>>,
-    ready: Option<Frame<'static>>,
+    wanted: Option<Wanted>,
+    ready: Option<Ready>,
 }
 
 impl ReaderSlot {
@@ -105,10 +116,27 @@ impl Camera {
         }
     }
 
-    /// The newest frame in coherent PSRAM, unless it is the one numbered
-    /// `seen`; then the next. Cancellation immediately releases any buffer
-    /// Core 1 already claimed for `reader`.
+    /// The newest completed frame in coherent PSRAM newer than `seen`.
+    /// Cancellation immediately releases any buffer Core 1 already claimed for
+    /// `reader`.
     pub async fn frame(&self, reader: usize, seen: Option<u32>) -> Frame<'static> {
+        match self.request(reader, Wanted::Completed(seen)).await {
+            Ready::Completed(frame) => frame,
+            Ready::Stream(_) => unreachable!(),
+        }
+    }
+
+    /// A pinned cut-through [`StreamFrame`] newer than `seen` once at least
+    /// 4 KiB of JPEG bytes have been captured (or a newer frame has already
+    /// completed). Cancellation immediately releases any pinned buffer.
+    pub async fn stream_frame(&self, reader: usize, seen: Option<u32>) -> StreamFrame<'static> {
+        match self.request(reader, Wanted::Stream(seen)).await {
+            Ready::Stream(frame) => frame,
+            Ready::Completed(_) => unreachable!(),
+        }
+    }
+
+    async fn request(&self, reader: usize, wanted: Wanted) -> Ready {
         struct Request<'a> {
             camera: &'a Camera,
             reader: usize,
@@ -130,7 +158,7 @@ impl Camera {
         self.ready[reader].reset();
         let stale = self.readers[reader].lock(|cell| {
             let mut slot = cell.borrow_mut();
-            slot.wanted = Some(seen);
+            slot.wanted = Some(wanted);
             slot.ready.take()
         });
         drop(stale);
@@ -141,8 +169,8 @@ impl Camera {
         };
 
         loop {
-            if let Some(frame) = self.readers[reader].lock(|cell| cell.borrow_mut().ready.take()) {
-                return frame;
+            if let Some(ready) = self.readers[reader].lock(|cell| cell.borrow_mut().ready.take()) {
+                return ready;
             }
             self.ready[reader].wait().await;
         }
@@ -302,28 +330,38 @@ async fn relay(camera: &'static Camera, capture: &'static Capture, reader: usize
     loop {
         camera.cancel[reader].reset();
         let wanted = camera.readers[reader].lock(|cell| cell.borrow().wanted);
-        let Some(seen) = wanted else {
-            camera.ask[reader].wait().await;
-            continue;
-        };
-        if let Either::First(frame) =
-            select(capture.frame(seen), camera.cancel[reader].wait()).await
-        {
-            camera.update_finished(capture);
-            let rejected = camera.readers[reader].lock(|cell| {
-                let mut slot = cell.borrow_mut();
-                if slot.wanted == Some(seen) {
-                    slot.wanted = None;
-                    slot.ready.replace(frame)
-                } else {
-                    Some(frame)
-                }
-            });
-            let delivered = rejected.is_none();
-            drop(rejected);
-            if delivered {
-                camera.ready[reader].signal(());
+        let ready = match wanted {
+            None => {
+                camera.ask[reader].wait().await;
+                continue;
             }
+            Some(Wanted::Completed(seen)) => {
+                match select(capture.frame(seen), camera.cancel[reader].wait()).await {
+                    Either::First(frame) => Ready::Completed(frame),
+                    Either::Second(()) => continue,
+                }
+            }
+            Some(Wanted::Stream(seen)) => {
+                match select(capture.stream_frame(seen), camera.cancel[reader].wait()).await {
+                    Either::First(frame) => Ready::Stream(frame),
+                    Either::Second(()) => continue,
+                }
+            }
+        };
+        camera.update_finished(capture);
+        let rejected = camera.readers[reader].lock(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.wanted == wanted {
+                slot.wanted = None;
+                slot.ready.replace(ready)
+            } else {
+                Some(ready)
+            }
+        });
+        let delivered = rejected.is_none();
+        drop(rejected);
+        if delivered {
+            camera.ready[reader].signal(());
         }
     }
 }

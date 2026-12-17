@@ -5,10 +5,17 @@
 const FRAME: u8 = 0x01;
 const STATUS: u8 = 0x02;
 const PONG: u8 = 0x03;
+const STREAM_FRAME: u8 = 0x04;
 const ACK: u8 = 0x81;
 const PING: u8 = 0x82;
 const SET: u8 = 0x83;
 const DRIVE: u8 = 0x84;
+
+/// Final trailer byte of a complete, valid `0x04` cut-through stream frame.
+pub const STREAM_VALID: u8 = 0x00;
+/// Final trailer byte of an aborted `0x04` cut-through stream frame; receivers
+/// silently discard the message without feeding the image decoder.
+pub const STREAM_ABORTED: u8 = 0x01;
 
 /// Full scale of [`ClientMessage::Drive`]: 1000 is 100 %.
 pub const DRIVE_MAX: i16 = 1000;
@@ -175,6 +182,13 @@ impl FrameInfo {
     pub fn encode(self) -> [u8; Self::LEN] {
         words(FRAME, self.seq, self.captured_us)
     }
+
+    /// Encodes the 16-byte `0x04` header starting a fragmented cut-through
+    /// JPEG message.
+    #[must_use]
+    pub fn encode_stream(self) -> [u8; Self::LEN] {
+        words(STREAM_FRAME, self.seq, self.captured_us)
+    }
 }
 
 /// Sent on connect, after each change of settings, and every
@@ -195,6 +209,10 @@ pub enum ServerMessage<'a> {
     /// A frame and its JPEG. Servers send it in two parts: [`ws::frame_head`](crate::ws::frame_head)
     /// and the JPEG straight from the camera buffer.
     Frame(FrameInfo, &'a [u8]),
+    /// A cut-through fragmented stream frame (`0x04`): `Some(jpeg)` when the
+    /// 1-byte trailer is [`STREAM_VALID`] (`0x00`), or `None` when aborted with
+    /// [`STREAM_ABORTED`] (`0x01`).
+    StreamFrame(FrameInfo, Option<&'a [u8]>),
     Status(Status),
     /// Answers a ping with its token and the device clock.
     Pong {
@@ -244,6 +262,16 @@ impl<'a> ServerMessage<'a> {
                 let (seq, captured_us, jpeg) = split_words(rest)?;
                 Ok(Self::Frame(FrameInfo { seq, captured_us }, jpeg))
             }
+            [STREAM_FRAME, _, _, _, ref rest @ ..] => {
+                let (seq, captured_us, body) = split_words(rest)?;
+                let (&trailer, jpeg) = body.split_last().ok_or(DecodeError::Short)?;
+                let info = FrameInfo { seq, captured_us };
+                match trailer {
+                    STREAM_VALID => Ok(Self::StreamFrame(info, Some(jpeg))),
+                    STREAM_ABORTED => Ok(Self::StreamFrame(info, None)),
+                    _ => Err(DecodeError::Invalid),
+                }
+            }
             [STATUS, rssi, f0, f1, size, quality, toggles, _, ..] => Ok(Self::Status(Status {
                 capture_fps_x10: u16::from_le_bytes([f0, f1]),
                 rssi: Some(i8::from_le_bytes([rssi])).filter(|&rssi| rssi != 0),
@@ -259,7 +287,7 @@ impl<'a> ServerMessage<'a> {
                 let (token, device_us, _) = split_words(rest)?;
                 Ok(Self::Pong { token, device_us })
             }
-            [] | [FRAME | STATUS | PONG, ..] => Err(DecodeError::Short),
+            [] | [FRAME | STREAM_FRAME | STATUS | PONG, ..] => Err(DecodeError::Short),
             _ => Err(DecodeError::Unknown),
         }
     }
@@ -382,6 +410,14 @@ mod tests {
             }
             .encode(),
             [1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(
+            FrameInfo {
+                seq: 0x0403_0201,
+                captured_us: 0x0c0b_0a09_0807_0605
+            }
+            .encode_stream(),
+            [4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert_eq!(STATUS_SAMPLE.encode(), [2, 199, 253, 0, 4, 40, 0b101, 0]);
         assert_eq!(
@@ -547,5 +583,45 @@ mod tests {
             ServerMessage::decode(&status.encode()),
             Ok(ServerMessage::Status(status))
         );
+    }
+
+    #[test]
+    fn stream_frame_decodes_valid_and_aborted_trailers() {
+        let info = FrameInfo {
+            seq: 17,
+            captured_us: 987_654,
+        };
+        let mut valid = Vec::from(info.encode_stream());
+        valid.extend([0xff, 0xd8, 0x11, 0xff, 0xd9, STREAM_VALID]);
+        assert_eq!(
+            ServerMessage::decode(&valid),
+            Ok(ServerMessage::StreamFrame(
+                info,
+                Some(&[0xff, 0xd8, 0x11, 0xff, 0xd9])
+            ))
+        );
+
+        let mut aborted = Vec::from(info.encode_stream());
+        aborted.extend([0xff, 0xd8, 0x11, STREAM_ABORTED]);
+        assert_eq!(
+            ServerMessage::decode(&aborted),
+            Ok(ServerMessage::StreamFrame(info, None))
+        );
+
+        let mut bad_trailer = Vec::from(info.encode_stream());
+        bad_trailer.push(0x02);
+        assert_eq!(
+            ServerMessage::decode(&bad_trailer),
+            Err(DecodeError::Invalid)
+        );
+
+        // Fewer than 17 bytes (missing the 1-byte trailer) is Short.
+        let header_only = info.encode_stream();
+        for cut in 0..=header_only.len() {
+            assert_eq!(
+                ServerMessage::decode(&header_only[..cut]),
+                Err(DecodeError::Short)
+            );
+        }
     }
 }

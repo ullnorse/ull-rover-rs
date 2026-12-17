@@ -35,7 +35,7 @@ use rover_link::{
 };
 use static_cell::ConstStaticCell;
 use ull_esp_board_esp32_cam::psram_buffer;
-use ull_esp_platform::camera::FRAMES;
+use ull_esp_platform::camera::{FRAMES, Frame, STREAM_CHUNK_MIN, StreamData, StreamFrame};
 
 use crate::StartError;
 use crate::camera::Camera;
@@ -81,6 +81,13 @@ const PROBE_PAUSE: Duration = Duration::from_millis(2);
 /// A video takes its next frame once no more than this is left in the send
 /// buffer: enough to keep the link busy, too little to go stale.
 const PIPELINE_BYTES: usize = 6 * 1024;
+/// Maximum JPEG payload per RFC 6455 fragment in cut-through `0x04` mode
+/// (`4..=16 KiB` for crisp TCP MSS packing and prompt abort/close handling).
+const STREAM_FRAGMENT_MAX: usize = 16 * 1024;
+const _: () = assert!(STREAM_FRAGMENT_MAX >= STREAM_CHUNK_MIN);
+/// Maximum wait for the next camera DMA chunk inside an open `0x04` message
+/// before terminating the message cleanly with an abort trailer (`0x01`).
+const STREAM_CAPTURE_WAIT: Duration = Duration::from_millis(500);
 /// Minimum interval between `heap::free_internal()` checks inside `observe`,
 /// avoiding critical-section interrupt masking on every TCP wakeup.
 const HEAP_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -398,6 +405,11 @@ impl Track {
     }
 }
 
+enum OutboundFrame {
+    Completed(Frame<'static>),
+    Stream(StreamFrame<'static>),
+}
+
 /// Shared state between `rx_loop` and `tx_loop` within one WebSocket worker task.
 struct VideoControl {
     window: SendWindow<WINDOW>,
@@ -593,6 +605,7 @@ impl Connection {
         let tx_loop = async {
             let mut last_sent: Option<u32> = None;
             let mut ready: Option<Instant> = None;
+            let mut congested = false;
             loop {
                 wake_tx.reset();
 
@@ -677,6 +690,16 @@ impl Connection {
                     ready = None;
                 }
 
+                let use_cut_through = viewers() == 1
+                    && !any_viewer_stalled()
+                    && !congested
+                    && queued <= PIPELINE_BYTES
+                    && {
+                        let t = track.borrow();
+                        t.recovery.stuck_ms(now.as_millis()) == 0
+                            && t.watch.as_ref().is_none_or(|w| !w.cut)
+                    };
+
                 let flushed = async {
                     if queued == 0 {
                         pending::<Result<(), Lost>>().await
@@ -690,41 +713,49 @@ impl Connection {
                     }
                     // Only then is the frame taken, so it is the newest.
                     turns::wait(index, since).await;
-                    camera.frame(reader, last_sent).await
+                    if use_cut_through {
+                        OutboundFrame::Stream(camera.stream_frame(reader, last_sent).await)
+                    } else {
+                        OutboundFrame::Completed(camera.frame(reader, last_sent).await)
+                    }
                 };
 
                 match select4(wake_tx.wait(), Timer::at(wake), flushed, frame).await {
                     Either4::First(()) | Either4::Second(()) => {}
                     Either4::Third(res) => res?,
-                    Either4::Fourth(frame) => {
-                        let seq = frame.sequence;
+                    Either4::Fourth(outbound) => {
+                        let (seq, captured_us) = match &outbound {
+                            OutboundFrame::Completed(f) => (f.sequence, f.started.as_micros()),
+                            OutboundFrame::Stream(s) => (s.sequence, s.started.as_micros()),
+                        };
                         if !control.borrow_mut().window.send(seq) {
                             continue;
                         }
-                        let frame_start = Instant::now();
-                        let end = frame_start + STALLED;
-                        let info = FrameInfo {
-                            seq,
-                            captured_us: frame.started.as_micros(),
-                        };
+                        let end = Instant::now() + STALLED;
+                        let info = FrameInfo { seq, captured_us };
                         track.borrow_mut().take_peak_stuck_ms();
                         let sending = Sending::new(index);
-                        let head = ws::frame_head(info, frame.len());
-                        send(&mut tx, track, &sending, &head, end).await?;
-                        // Straight from the capture's buffer into the socket's.
-                        send(&mut tx, track, &sending, &frame, end).await?;
-                        drop(frame);
-                        drain(&mut tx, track, &sending, PIPELINE_BYTES, end).await?;
+                        let Some(mut io_elapsed) =
+                            send_outbound(&mut tx, track, &sending, &control, outbound, info, end)
+                                .await?
+                        else {
+                            control.borrow_mut().window.abort(seq);
+                            last_sent = Some(seq);
+                            ready = None;
+                            continue;
+                        };
 
-                        let drain_ms = u32::try_from(
-                            Instant::now()
-                                .saturating_duration_since(frame_start)
-                                .as_millis(),
-                        )
-                        .unwrap_or(u32::MAX);
+                        let io_at = Instant::now();
+                        drain(&mut tx, track, &sending, PIPELINE_BYTES, end).await?;
+                        io_elapsed += Instant::now().saturating_duration_since(io_at);
+
+                        let drain_ms = u32::try_from(io_elapsed.as_millis()).unwrap_or(u32::MAX);
                         let peak_stuck_ms = track.borrow_mut().take_peak_stuck_ms();
+                        congested = drain_ms > AdaptiveQuality::DRAIN_BACKOFF_MS
+                            || peak_stuck_ms >= AdaptiveQuality::STUCK_BACKOFF_MS;
                         SENT.fetch_add(1, Ordering::Relaxed);
-                        let skipped = last_sent.map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
+                        let skipped =
+                            last_sent.map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
                         SKIPPED.fetch_add(skipped, Ordering::Relaxed);
                         camera.observe_delivery(
                             skipped,
@@ -769,6 +800,107 @@ impl Connection {
 
 fn observe(tx: &mut TcpWriter<'_>, track: &RefCell<Track>) -> bool {
     track.borrow_mut().observe(Instant::now(), tx.send_queue())
+}
+
+async fn send_whole_jpeg(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    sending: &Sending,
+    info: FrameInfo,
+    jpeg: &[u8],
+    end: Instant,
+) -> Result<Duration, Lost> {
+    let head = ws::frame_head(info, jpeg.len());
+    let io_at = Instant::now();
+    send(tx, track, sending, &head, end).await?;
+    send(tx, track, sending, jpeg, end).await?;
+    Ok(Instant::now().saturating_duration_since(io_at))
+}
+
+/// Sends either a completed `0x01` frame or a cut-through `0x04` fragmented
+/// stream frame. Returns `Ok(Some(io_elapsed))` when a valid frame was written,
+/// or `Ok(None)` when a cut-through frame aborted (after terminating any open
+/// RFC 6455 message with `0x01`).
+async fn send_outbound(
+    tx: &mut TcpWriter<'_>,
+    track: &RefCell<Track>,
+    sending: &Sending,
+    control: &RefCell<VideoControl>,
+    outbound: OutboundFrame,
+    info: FrameInfo,
+    end: Instant,
+) -> Result<Option<Duration>, Lost> {
+    match outbound {
+        OutboundFrame::Completed(frame) => {
+            let elapsed = send_whole_jpeg(tx, track, sending, info, &frame, end).await?;
+            drop(frame);
+            Ok(Some(elapsed))
+        }
+        OutboundFrame::Stream(mut stream) => {
+            if let Some(jpeg) = stream.complete_bytes() {
+                let elapsed = send_whole_jpeg(tx, track, sending, info, jpeg, end).await?;
+                drop(stream);
+                return Ok(Some(elapsed));
+            }
+            let first =
+                with_timeout(STREAM_CAPTURE_WAIT, stream.next_chunk(STREAM_FRAGMENT_MAX)).await;
+            let first_chunk = match first {
+                Ok(StreamData::Complete(jpeg)) => {
+                    let elapsed = send_whole_jpeg(tx, track, sending, info, jpeg, end).await?;
+                    drop(stream);
+                    return Ok(Some(elapsed));
+                }
+                Ok(StreamData::Aborted) | Err(TimeoutError) => {
+                    return Ok(None);
+                }
+                Ok(StreamData::Part(chunk)) => chunk,
+            };
+
+            // Strict RFC 6455 non-interleaving zone: once `FIN=0, opcode=Binary`
+            // is written, no other binary data frame may go out until `FIN=1`.
+            let head = ws::stream_start_head(info, first_chunk.len());
+            let io_at = Instant::now();
+            send(tx, track, sending, &head, end).await?;
+            send(tx, track, sending, first_chunk, end).await?;
+            let mut io_elapsed = Instant::now().saturating_duration_since(io_at);
+
+            let completed = loop {
+                if control.borrow().closing.is_some() {
+                    break false;
+                }
+                let next =
+                    with_timeout(STREAM_CAPTURE_WAIT, stream.next_chunk(STREAM_FRAGMENT_MAX)).await;
+                match next {
+                    Ok(StreamData::Part(chunk)) => {
+                        let head = ws::stream_chunk_head(chunk.len());
+                        let io_at = Instant::now();
+                        send(tx, track, sending, &head, end).await?;
+                        send(tx, track, sending, chunk, end).await?;
+                        io_elapsed += Instant::now().saturating_duration_since(io_at);
+                    }
+                    Ok(StreamData::Complete(tail)) => {
+                        let head = ws::stream_end_head(tail.len());
+                        let io_at = Instant::now();
+                        send(tx, track, sending, &head, end).await?;
+                        if !tail.is_empty() {
+                            send(tx, track, sending, tail, end).await?;
+                        }
+                        send(tx, track, sending, &ws::STREAM_VALID_TRAILER, end).await?;
+                        io_elapsed += Instant::now().saturating_duration_since(io_at);
+                        break true;
+                    }
+                    Ok(StreamData::Aborted) | Err(TimeoutError) => break false,
+                }
+            };
+            drop(stream);
+            if completed {
+                Ok(Some(io_elapsed))
+            } else {
+                send(tx, track, sending, &ws::STREAM_ABORT_FINAL, end).await?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// Writes what fits, at least a byte.

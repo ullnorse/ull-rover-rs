@@ -56,10 +56,21 @@ Receivers skip kinds they do not know.
 | `0x01` frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG |
 | `0x02` status | rover | RSSI `i8` dBm, captured fps × 10 `u16`, size, quality, toggles, `-` |
 | `0x03` pong | rover | `- - -`, token `u32`, device clock `u64` µs |
+| `0x04` stream frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG, 1-byte trailer (`0x00` valid, `0x01` aborted) |
 | `0x81` acknowledge | page | `- - -`, sequence `u32` |
 | `0x82` ping | page | `- - -`, token `u32` |
 | `0x83` set | page | field, value, `-` |
 | `0x84` drive | page | `- - -`, throttle `i16`, turn `i16` |
+
+- `0x04` is sent as an RFC 6455 fragmented binary WebSocket message (`FIN=0,
+  opcode=Binary` carrying the 16-byte header and initial JPEG chunk, zero or
+  more `FIN=0, opcode=Continue` middle chunks of `4..=16 KiB`, and `FIN=1,
+  opcode=Continue` carrying any remaining JPEG tail plus the 1-byte validity
+  trailer) so Wi-Fi transmission overlaps camera readout. The browser's
+  WebSocket stack reassembles the fragments into one `ArrayBuffer`; the page
+  silently discards any `0x04` message whose trailing byte is non-zero (`0x01`
+  abort) without feeding the decoder or acknowledging it, and decodes `[16 ..
+  byteLength - 1]` identically to `0x01` when the trailing byte is `0x00`.
 
 - Sequence numbers count captured frames, so a gap is a skipped frame.
 - `captured` is the device clock when the firmware found the frame's first
@@ -134,11 +145,35 @@ through `ProCpu`'s cache alone). Because both cores and PSRAM are active,
 v3.1 errata WDT-3.15, so `TIMG1` (`board.watchdog`) is left untouched by the
 application. `wheel-test` stays single-core without Wi-Fi or PSRAM.
 
-The camera interrupt on Core 1 fills one of three frame buffers in coherent
-PSRAM. A video task on Core 0 awaits the newest finished `Frame<'static>`
-through its dedicated relay slot and copies the JPEG slice straight into its
-socket, its only copy on the way to the network stack, then drops the `Frame` to
-release the slot.
+The camera interrupt on Core 1 stages unpacked DMA bytes in a 512-byte internal
+SRAM buffer and burst-copies them into one of three frame buffers in coherent
+`Evenodd` PSRAM, publishing byte progress and completion/abort state with
+`Release`/`Acquire` atomics while keeping the slot pinned whenever a reader
+holds it:
+
+- **Single caught-up viewer (`0x04` cut-through):** when `viewers == 1` and the
+  viewer's link is healthy (`tx.send_queue() <= 6 KiB`, no send stall or
+  congestion backoff), Core 0 acquires a pinned `StreamFrame<'static>` as soon
+  as `>= 4 KiB` of JPEG bytes have landed in PSRAM (waking every `>= 4 KiB` and
+  on `EOI` or abort) and streams `4..=16 KiB` RFC 6455 fragments onto TCP while
+  Core 1's `I2S0` DMA is still clocking out the rest of the frame. If capture
+  already completed before the first fragment is written, `server.rs` sends an
+  unfragmented `0x01` frame directly.
+- **Automatic `0x01` fallback:** when a second viewer joins (`viewers >= 2`) or
+  when the link is congested or stalled, viewers take completed `Frame<'static>`
+  buffers and send unfragmented `0x01` frames. If a second viewer joins while
+  Viewer 0 is mid-`0x04` frame, Viewer 0 finishes its in-flight `0x04` message
+  cleanly and both viewers switch to `0x01` on the next frame; when the second
+  viewer leaves, Viewer 0 resumes `0x04` automatically.
+- **Strict RFC 6455 non-interleaving & clean abort:** once `FIN=0,
+  opcode=Binary` is written on a socket, `tx_loop` defers `Status`, `Pong`, and
+  control replies until `FIN=1, opcode=Continue` has been written. If the camera
+  aborts mid-frame (truncation, overflow, DMA overrun, or sensor stop/timeout)
+  while the socket is still writable, `tx_loop` closes the open message with
+  `[0x80, 0x01, 0x01]` (`FIN=1, Continue`, `0x01` abort trailer) and releases
+  the `SendWindow` slot so the WebSocket stays healthy for the next frame.
+  `AdaptiveQuality` measures actual socket write/drain time without counting
+  time spent waiting on the camera sensor.
 
 Once a connection upgrades to `/ws`, `server.rs` splits the `TcpSocket` into a
 reader and a writer running concurrently inside the worker task:
@@ -307,12 +342,12 @@ and `ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
 
 | Internal RAM | Bytes |
 |---|---|
-| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 70,596 |
-| Static data without the ring, primary TX buffer and heap | 53,000 |
+| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 72,792 |
+| Static data without the ring, primary TX buffer and heap | 54,508 |
 | Camera DMA ring | 32,832 |
 | Worker 0 primary TCP TX buffer (`.bss`) | 24,576 |
 | Heap, two regions (64 KiB `.bss` + 96 KiB reclaimed `dram2`) | 163,840 |
-| Core 0 main stack (`.stack`) | 20,656 |
+| Core 0 main stack (`.stack`) | 19,152 |
 | Core 1 (`AppCpu`) main stack (allocated once from internal heap) | 8,192 |
 
 Workers `0` and `1` (matching the 2-viewer limit) keep `24 KiB` TX and `2 KiB`
@@ -327,9 +362,9 @@ The rest of the internal heap is for Wi-Fi. By `esp-radio`'s defaults that is
 1.6 KB each, plus the driver's own state and task stacks. After the `8 KiB`
 Core 1 stack and `28 KiB` primary socket allocations, about `74 KiB` of internal
 heap remain free when idle on hardware (`121 KiB` in `jumperwire hil`). Core 0's
-observed main-stack peak drops to `4,432 B` in `jumperwire hil` (> 4.6× headroom
-inside the `20,656 B` `.stack`), and Core 1's observed stack peak is `1,900 B`
-(> 4.3× headroom inside its `8,192 B` stack). `observe()` samples
+observed main-stack peak is `4,840 B` in `jumperwire hil` (~4.0× headroom
+inside the `19,152 B` `.stack`), and Core 1's observed stack peak is `1,964 B`
+(> 4.1× headroom inside its `8,192 B` stack). `observe()` samples
 `heap::free_internal()` at most once every 250 ms per viewer so heap walks do
 not contend with Core 1 or mask local interrupts on every TCP wakeup.
 

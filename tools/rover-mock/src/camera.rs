@@ -179,6 +179,10 @@ impl Viewer<'_> {
     pub fn newest(&self) -> Option<Arc<Frame>> {
         self.shared.state().newest.clone()
     }
+
+    pub fn viewers(&self) -> usize {
+        self.shared.state().viewers
+    }
 }
 
 impl Drop for Viewer<'_> {

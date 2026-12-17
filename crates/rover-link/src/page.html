@@ -348,7 +348,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
 <script>
 'use strict';
 // The other end of crates/rover-link/src/message.rs.
-const FRAME = 1, STATUS = 2, PONG = 3, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84;
+const FRAME = 1, STATUS = 2, PONG = 3, STREAM = 4, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84;
 const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
 const DRIVE_REPEAT_MS = 120;
 
@@ -420,6 +420,10 @@ function receive(buffer) {
   const kind = buffer.byteLength ? dv.getUint8(0) : 0;
   if (kind === FRAME && buffer.byteLength > 16) {
     waiting = { seq: dv.getUint32(4, true), captured: deviceMs(dv), jpeg: new Uint8Array(buffer, 16) };
+    decode();
+  } else if (kind === STREAM && buffer.byteLength >= 17) {
+    if (dv.getUint8(buffer.byteLength - 1) !== 0 || buffer.byteLength === 17) return;
+    waiting = { seq: dv.getUint32(4, true), captured: deviceMs(dv), jpeg: new Uint8Array(buffer, 16, buffer.byteLength - 17) };
     decode();
   } else if (kind === STATUS && buffer.byteLength >= 8) {
     if (!connected) {

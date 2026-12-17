@@ -63,6 +63,17 @@ impl<const N: usize> SendWindow<N> {
         }
     }
 
+    /// Drops `seq` from the unacknowledged window when a cut-through frame
+    /// aborts mid-stream (`0x01` trailer), since the viewer silently discards
+    /// it without sending [`ClientMessage::Ack`](crate::ClientMessage::Ack).
+    /// `seq` remains the newest attempted sequence so older frames are refused.
+    pub fn abort(&mut self, seq: u32) {
+        if let Some(index) = self.sent[..self.len].iter().position(|&sent| sent == seq) {
+            self.sent.copy_within(index + 1..self.len, 0);
+            self.len -= 1;
+        }
+    }
+
     /// Stops waiting for the frames in flight. For when TCP has delivered
     /// them and their acknowledgements are held up: the page drops all but
     /// the newest frame by itself.
@@ -162,5 +173,25 @@ mod tests {
         window.ack(0);
         assert_eq!(window.in_flight(), 0);
         assert!(window.can_send(1));
+    }
+
+    #[test]
+    fn aborted_cut_through_frames_do_not_leak_window_slots() {
+        let mut window = opened();
+        assert!(window.send(4));
+        assert!(window.send(5));
+        assert_eq!(window.in_flight(), 2);
+        // Frame 5 aborts mid-stream: slot frees up, frame 4 stays in flight,
+        // and <= 5 cannot be sent again.
+        window.abort(5);
+        assert_eq!(window.in_flight(), 1);
+        assert!(!window.can_send(4));
+        assert!(!window.can_send(5));
+        assert!(window.send(6));
+        assert_eq!(window.in_flight(), 2);
+        window.abort(6);
+        assert_eq!(window.in_flight(), 1);
+        window.ack(4);
+        assert_eq!(window.in_flight(), 0);
     }
 }
