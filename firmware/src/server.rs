@@ -603,9 +603,11 @@ impl Connection {
         };
 
         let tx_loop = async {
-            let mut last_sent: Option<u32> = None;
+            let mut last_seen: Option<u32> = None;
+            let mut last_delivered: Option<u32> = None;
             let mut ready: Option<Instant> = None;
             let mut congested = false;
+            let mut consecutive_aborts: u32 = 0;
             loop {
                 wake_tx.reset();
 
@@ -683,7 +685,7 @@ impl Connection {
                     }
                 }
 
-                let next_seq = last_sent.map_or(0, |seq| seq.wrapping_add(1));
+                let next_seq = last_seen.map_or(0, |seq| seq.wrapping_add(1));
                 let may_send = control.borrow().window.can_send(next_seq);
                 let since = *ready.get_or_insert(now);
                 if !may_send {
@@ -714,9 +716,9 @@ impl Connection {
                     // Only then is the frame taken, so it is the newest.
                     turns::wait(index, since).await;
                     if use_cut_through {
-                        OutboundFrame::Stream(camera.stream_frame(reader, last_sent).await)
+                        OutboundFrame::Stream(camera.stream_frame(reader, last_seen).await)
                     } else {
-                        OutboundFrame::Completed(camera.frame(reader, last_sent).await)
+                        OutboundFrame::Completed(camera.frame(reader, last_seen).await)
                     }
                 };
 
@@ -735,37 +737,65 @@ impl Connection {
                         let info = FrameInfo { seq, captured_us };
                         track.borrow_mut().take_peak_stuck_ms();
                         let sending = Sending::new(index);
-                        let Some(mut io_elapsed) =
-                            send_outbound(&mut tx, track, &sending, &control, outbound, info, end)
-                                .await?
-                        else {
-                            control.borrow_mut().window.abort(seq);
-                            last_sent = Some(seq);
-                            ready = None;
-                            continue;
-                        };
+                        match send_outbound(&mut tx, track, &sending, &control, outbound, info, end)
+                            .await?
+                        {
+                            SendOutcome::Aborted {
+                                io_elapsed,
+                                bytes_sent,
+                            } => {
+                                control.borrow_mut().window.abort(seq);
+                                last_seen = Some(seq);
+                                ready = None;
+                                consecutive_aborts = consecutive_aborts.saturating_add(1);
+                                let drain_ms =
+                                    u32::try_from(io_elapsed.as_millis()).unwrap_or(u32::MAX);
+                                let peak_stuck_ms = track.borrow_mut().take_peak_stuck_ms();
+                                let heavy_or_repeated =
+                                    bytes_sent >= crate::camera::FRAME_BYTES / 2
+                                        || consecutive_aborts >= 2;
+                                if peak_stuck_ms >= AdaptiveQuality::STUCK_BACKOFF_MS
+                                    || drain_ms > AdaptiveQuality::DRAIN_BACKOFF_MS
+                                    || heavy_or_repeated
+                                {
+                                    congested = true;
+                                    camera.observe_delivery(
+                                        u32::from(heavy_or_repeated),
+                                        drain_ms,
+                                        peak_stuck_ms,
+                                        true,
+                                        any_viewer_stalled(),
+                                    );
+                                }
+                                continue;
+                            }
+                            SendOutcome::Delivered(mut io_elapsed) => {
+                                consecutive_aborts = 0;
+                                let io_at = Instant::now();
+                                drain(&mut tx, track, &sending, PIPELINE_BYTES, end).await?;
+                                io_elapsed += Instant::now().saturating_duration_since(io_at);
 
-                        let io_at = Instant::now();
-                        drain(&mut tx, track, &sending, PIPELINE_BYTES, end).await?;
-                        io_elapsed += Instant::now().saturating_duration_since(io_at);
-
-                        let drain_ms = u32::try_from(io_elapsed.as_millis()).unwrap_or(u32::MAX);
-                        let peak_stuck_ms = track.borrow_mut().take_peak_stuck_ms();
-                        congested = drain_ms > AdaptiveQuality::DRAIN_BACKOFF_MS
-                            || peak_stuck_ms >= AdaptiveQuality::STUCK_BACKOFF_MS;
-                        SENT.fetch_add(1, Ordering::Relaxed);
-                        let skipped =
-                            last_sent.map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
-                        SKIPPED.fetch_add(skipped, Ordering::Relaxed);
-                        camera.observe_delivery(
-                            skipped,
-                            drain_ms,
-                            peak_stuck_ms,
-                            true,
-                            any_viewer_stalled(),
-                        );
-                        last_sent = Some(seq);
-                        ready = None;
+                                let drain_ms =
+                                    u32::try_from(io_elapsed.as_millis()).unwrap_or(u32::MAX);
+                                let peak_stuck_ms = track.borrow_mut().take_peak_stuck_ms();
+                                congested = drain_ms > AdaptiveQuality::DRAIN_BACKOFF_MS
+                                    || peak_stuck_ms >= AdaptiveQuality::STUCK_BACKOFF_MS;
+                                SENT.fetch_add(1, Ordering::Relaxed);
+                                let skipped = last_delivered
+                                    .map_or(0, |last| seq.wrapping_sub(last).saturating_sub(1));
+                                SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+                                camera.observe_delivery(
+                                    skipped,
+                                    drain_ms,
+                                    peak_stuck_ms,
+                                    true,
+                                    any_viewer_stalled(),
+                                );
+                                last_seen = Some(seq);
+                                last_delivered = Some(seq);
+                                ready = None;
+                            }
+                        }
                     }
                 }
             }
@@ -817,10 +847,16 @@ async fn send_whole_jpeg(
     Ok(Instant::now().saturating_duration_since(io_at))
 }
 
+enum SendOutcome {
+    Delivered(Duration),
+    Aborted {
+        io_elapsed: Duration,
+        bytes_sent: usize,
+    },
+}
+
 /// Sends either a completed `0x01` frame or a cut-through `0x04` fragmented
-/// stream frame. Returns `Ok(Some(io_elapsed))` when a valid frame was written,
-/// or `Ok(None)` when a cut-through frame aborted (after terminating any open
-/// RFC 6455 message with `0x01`).
+/// stream frame.
 async fn send_outbound(
     tx: &mut TcpWriter<'_>,
     track: &RefCell<Track>,
@@ -829,18 +865,18 @@ async fn send_outbound(
     outbound: OutboundFrame,
     info: FrameInfo,
     end: Instant,
-) -> Result<Option<Duration>, Lost> {
+) -> Result<SendOutcome, Lost> {
     match outbound {
         OutboundFrame::Completed(frame) => {
             let elapsed = send_whole_jpeg(tx, track, sending, info, &frame, end).await?;
             drop(frame);
-            Ok(Some(elapsed))
+            Ok(SendOutcome::Delivered(elapsed))
         }
         OutboundFrame::Stream(mut stream) => {
             if let Some(jpeg) = stream.complete_bytes() {
                 let elapsed = send_whole_jpeg(tx, track, sending, info, jpeg, end).await?;
                 drop(stream);
-                return Ok(Some(elapsed));
+                return Ok(SendOutcome::Delivered(elapsed));
             }
             let first =
                 with_timeout(STREAM_CAPTURE_WAIT, stream.next_chunk(STREAM_FRAGMENT_MAX)).await;
@@ -848,16 +884,20 @@ async fn send_outbound(
                 Ok(StreamData::Complete(jpeg)) => {
                     let elapsed = send_whole_jpeg(tx, track, sending, info, jpeg, end).await?;
                     drop(stream);
-                    return Ok(Some(elapsed));
+                    return Ok(SendOutcome::Delivered(elapsed));
                 }
                 Ok(StreamData::Aborted) | Err(TimeoutError) => {
-                    return Ok(None);
+                    return Ok(SendOutcome::Aborted {
+                        io_elapsed: Duration::from_ticks(0),
+                        bytes_sent: 0,
+                    });
                 }
                 Ok(StreamData::Part(chunk)) => chunk,
             };
 
             // Strict RFC 6455 non-interleaving zone: once `FIN=0, opcode=Binary`
             // is written, no other binary data frame may go out until `FIN=1`.
+            let mut bytes_sent = first_chunk.len();
             let head = ws::stream_start_head(info, first_chunk.len());
             let io_at = Instant::now();
             send(tx, track, sending, &head, end).await?;
@@ -872,6 +912,7 @@ async fn send_outbound(
                     with_timeout(STREAM_CAPTURE_WAIT, stream.next_chunk(STREAM_FRAGMENT_MAX)).await;
                 match next {
                     Ok(StreamData::Part(chunk)) => {
+                        bytes_sent = bytes_sent.saturating_add(chunk.len());
                         let head = ws::stream_chunk_head(chunk.len());
                         let io_at = Instant::now();
                         send(tx, track, sending, &head, end).await?;
@@ -894,10 +935,15 @@ async fn send_outbound(
             };
             drop(stream);
             if completed {
-                Ok(Some(io_elapsed))
+                Ok(SendOutcome::Delivered(io_elapsed))
             } else {
+                let io_at = Instant::now();
                 send(tx, track, sending, &ws::STREAM_ABORT_FINAL, end).await?;
-                Ok(None)
+                io_elapsed += Instant::now().saturating_duration_since(io_at);
+                Ok(SendOutcome::Aborted {
+                    io_elapsed,
+                    bytes_sent,
+                })
             }
         }
     }

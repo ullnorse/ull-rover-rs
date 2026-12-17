@@ -25,7 +25,7 @@ pub const READERS: usize = 2;
 /// Largest JPEG kept; a larger one is dropped. Three of these take 1.9 MB of
 /// the 4 MB PSRAM. UXGA at quality 12 was about 140 KB on the board, and a
 /// finer quality needs more.
-const FRAME_BYTES: usize = 2048 * 1536 / 5;
+pub(crate) const FRAME_BYTES: usize = 2048 * 1536 / 5;
 /// How often the frame rate is measured.
 const TICK: Duration = Duration::from_secs(1);
 /// Ticks in a row without a frame before the sensor is restarted.
