@@ -13,4 +13,4 @@ workspace = true
 [dependencies]
 jpeg-encoder = "0.7.1"
 rover-drive = { path = "../../crates/rover-drive" }
-rover-link = { path = "../../crates/rover-link" }
+rover-link = { path = "../../crates/rover-link", features = ["plain-page"] }

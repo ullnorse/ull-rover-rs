@@ -30,6 +30,8 @@ const PULSE_BUDGET: Duration = Duration::from_secs(12);
 enum Stop {
     Command,
     Disconnected,
+    #[cfg_attr(not(feature = "xbox-ble"), allow(dead_code))]
+    Estop,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -38,11 +40,14 @@ struct State {
     active: Option<(usize, Drive, Instant)>,
     /// Why the last stop was asked for, until the task logs it.
     stopped: Option<(usize, Stop)>,
+    /// Viewer currently holding a latched emergency stop (e.g. Xbox `B`).
+    estop_owner: Option<usize>,
 }
 
 static STATE: CriticalSectionMutex<Cell<State>> = CriticalSectionMutex::new(Cell::new(State {
     active: None,
     stopped: None,
+    estop_owner: None,
 }));
 static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -70,7 +75,8 @@ pub fn start(
 }
 
 /// Posts a drive command from `viewer`. `(0, 0)` from any viewer stops at once;
-/// non-zero commands belong to one active viewer at a time.
+/// non-zero commands belong to one active viewer at a time and are rejected
+/// while an emergency stop is latched.
 pub fn set(viewer: usize, throttle: i16, turn: i16) {
     let drive = Drive::mix(throttle, turn);
     let wake = STATE.lock(|cell| {
@@ -83,6 +89,9 @@ pub fn set(viewer: usize, throttle: i16, turn: i16) {
             state.stopped = Some((viewer, Stop::Command));
             cell.set(state);
             return true;
+        }
+        if state.estop_owner.is_some() {
+            return false;
         }
         let now = Instant::now();
         if let Some((owner, _, until)) = state.active
@@ -101,15 +110,25 @@ pub fn set(viewer: usize, throttle: i16, turn: i16) {
     }
 }
 
-/// Releases `viewer` on disconnect, stopping the motors if it was driving.
-pub fn release(viewer: usize) {
+/// Latches or clears a per-viewer emergency stop. While active, motors stay
+/// stopped and non-zero [`set`] calls from any viewer are rejected.
+#[cfg_attr(not(feature = "xbox-ble"), allow(dead_code))]
+pub fn estop(viewer: usize, active: bool) {
     let wake = STATE.lock(|cell| {
         let mut state = cell.get();
-        if let Some((owner, _, _)) = state.active
-            && owner == viewer
-        {
-            state.active = None;
-            state.stopped = Some((viewer, Stop::Disconnected));
+        if active {
+            let changed = state.estop_owner != Some(viewer) || state.active.is_some();
+            state.estop_owner = Some(viewer);
+            if let Some((owner, _, _)) = state.active.take() {
+                state.stopped = Some((owner, Stop::Estop));
+            }
+            if changed {
+                cell.set(state);
+            }
+            return changed;
+        }
+        if state.estop_owner == Some(viewer) {
+            state.estop_owner = None;
             cell.set(state);
             return true;
         }
@@ -120,16 +139,76 @@ pub fn release(viewer: usize) {
     }
 }
 
+/// Releases `viewer` on disconnect, clearing any E-stop it held and stopping
+/// the motors if it was driving.
+pub fn release(viewer: usize) {
+    let wake = STATE.lock(|cell| {
+        let mut state = cell.get();
+        let mut changed = false;
+        if state.estop_owner == Some(viewer) {
+            state.estop_owner = None;
+            changed = true;
+        }
+        if let Some((owner, _, _)) = state.active
+            && owner == viewer
+        {
+            state.active = None;
+            state.stopped = Some((viewer, Stop::Disconnected));
+            changed = true;
+        }
+        if changed {
+            cell.set(state);
+        }
+        changed
+    });
+    if wake {
+        CHANGED.signal(());
+    }
+}
+
+/// Immediately stops Wi-Fi HTTP/WS viewers (`owner < server::WORKERS`),
+/// leaving non-Wi-Fi drivers (such as Xbox BLE) active.
+pub fn stop_wifi() {
+    let wake = STATE.lock(|cell| {
+        let mut state = cell.get();
+        let mut changed = false;
+        if let Some(owner) = state.estop_owner
+            && owner < crate::server::WORKERS
+        {
+            state.estop_owner = None;
+            changed = true;
+        }
+        if let Some((owner, _, _)) = state.active
+            && owner < crate::server::WORKERS
+        {
+            state.active = None;
+            state.stopped = Some((owner, Stop::Disconnected));
+            changed = true;
+        }
+        if changed {
+            cell.set(state);
+        }
+        changed
+    });
+    if wake {
+        CHANGED.signal(());
+    }
+}
+
 /// Immediately stops the motors regardless of which viewer holds control.
+#[allow(dead_code)]
 pub fn stop_all() {
     let wake = STATE.lock(|cell| {
         let mut state = cell.get();
+        let mut changed = state.estop_owner.take().is_some();
         if let Some((owner, _, _)) = state.active.take() {
             state.stopped = Some((owner, Stop::Disconnected));
-            cell.set(state);
-            return true;
+            changed = true;
         }
-        false
+        if changed {
+            cell.set(state);
+        }
+        changed
     });
     if wake {
         CHANGED.signal(());
@@ -177,26 +256,34 @@ async fn task(mut motors: Motors) {
                     motors.set(next);
                 }
                 if applied == Drive::STOP || driver != Some(owner) {
-                    log::info!(
+                    log::debug!(
                         "viewer {owner}: drive left {}, right {}",
                         floored.left(),
                         floored.right()
                     );
                 }
+                let reversed_to_zero = (applied.left() != 0
+                    && next.left() == 0
+                    && floored.left() != 0)
+                    || (applied.right() != 0 && next.right() == 0 && floored.right() != 0);
                 applied = next;
                 driver = Some(owner);
                 if next != floored {
-                    let at = match next_step_at {
-                        Some(t) if now < t => t,
-                        Some(t) => {
-                            let candidate = t + SLEW_TICK;
-                            if candidate > now {
-                                candidate
-                            } else {
-                                now + SLEW_TICK
+                    let at = if reversed_to_zero {
+                        now + SLEW_TICK
+                    } else {
+                        match next_step_at {
+                            Some(t) if now < t => t,
+                            Some(t) => {
+                                let candidate = t + SLEW_TICK;
+                                if candidate > now {
+                                    candidate
+                                } else {
+                                    now + SLEW_TICK
+                                }
                             }
+                            None => now + SLEW_TICK,
                         }
-                        None => now + SLEW_TICK,
                     };
                     next_step_at = Some(at);
                     step_deadline = Some(at);
@@ -216,10 +303,11 @@ async fn task(mut motors: Motors) {
                         );
                     } else if let Some((who, stop)) = stop_note {
                         match stop {
-                            Stop::Command => log::info!("viewer {who}: drive stopped"),
+                            Stop::Command => log::debug!("viewer {who}: drive stopped"),
                             Stop::Disconnected => {
-                                log::info!("viewer {who}: disconnected, drive stopped");
+                                log::debug!("viewer {who}: disconnected, drive stopped");
                             }
+                            Stop::Estop => log::warn!("viewer {who}: emergency stop"),
                         }
                     }
                 }

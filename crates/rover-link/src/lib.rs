@@ -6,8 +6,8 @@
 //! Generic HTTP/1.1 negotiation, RFC 6455 WebSocket framing, send-window flow
 //! control, AIMD quality adaptation, gap diagnostics, and TCP tail-loss probing
 //! come from [`ull_esp_core`]. This crate defines the rover's HTML UI
-//! ([`PAGE`] / [`PAGE_GZIP`]), binary wire messages ([`message`]), and thin
-//! rover-specific [`http`] and [`ws`] wrappers.
+//! ([`PAGE_GZIP`], or [`PAGE`] when `plain-page` is enabled), binary wire
+//! messages ([`message`]), and thin rover-specific [`http`] and [`ws`] wrappers.
 
 pub mod http;
 pub mod message;
@@ -15,15 +15,16 @@ pub mod ws;
 
 pub use message::{
     ClientMessage, DRIVE_MAX, DecodeError, FrameInfo, FrameSize, STREAM_ABORTED, STREAM_VALID,
-    ServerMessage, Setting, Settings, Status,
+    ServerMessage, Setting, Settings, Status, XboxStatus,
 };
 pub use ull_esp_core::net::Recovery;
 pub use ull_esp_core::stream::{AdaptiveQuality, Gap, GapWatch, Moment, Quality, SendWindow};
 
-/// The viewer: one HTML file that loads nothing else.
+/// The viewer: one HTML file that loads nothing else (available when `plain-page` is enabled).
+#[cfg(feature = "plain-page")]
 pub const PAGE: &str = include_str!("page.html");
 
-/// [`PAGE`], compressed with gzip at build time.
+/// The minified viewer page, compressed with gzip at build time.
 pub const PAGE_GZIP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/page.html.gz"));
 
 /// Frames on their way to one browser at most. Two keep the link busy while

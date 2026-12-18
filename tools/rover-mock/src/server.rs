@@ -13,7 +13,7 @@ use rover_link::{
     WINDOW,
 };
 
-use crate::camera::Camera;
+use crate::camera::{Camera, Viewer};
 use crate::link::{LinkConfig, SlowWriter, sleep_until};
 
 /// How often to look for a new frame. The firmware waits on the capture
@@ -69,16 +69,18 @@ pub fn serve(mut stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Re
             write!(stream, "{head}")?;
             stream.write_all(head.body())
         }
-        Request::XboxPair | Request::XboxStatus => stream.write_all(http::NOT_FOUND.as_bytes()),
         Request::Refuse(response) => stream.write_all(response.as_bytes()),
-        Request::Upgrade(response) => {
-            stream.write_all(response.as_bytes())?;
-            video(stream, camera, link)
+        Request::Upgrade(key) => {
+            let Some(viewer) = camera.viewer() else {
+                return stream.write_all(http::SERVICE_UNAVAILABLE.as_bytes());
+            };
+            stream.write_all(&http::upgrade_response(&key))?;
+            video(stream, viewer, link)
         }
     }
 }
 
-fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()> {
+fn video(stream: TcpStream, viewer: Viewer<'_>, link: LinkConfig) -> io::Result<()> {
     let (events, inbox) = channel();
     let reader = stream.try_clone()?;
     thread::spawn(move || {
@@ -87,7 +89,6 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
         }
     });
 
-    let viewer = camera.viewer();
     let mut out = SlowWriter::new(stream, link);
     let mut window = SendWindow::<WINDOW>::new();
     let mut next_status = Instant::now();
@@ -111,6 +112,7 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
                     Event::Message(ClientMessage::Drive { throttle, turn }) => {
                         viewer.drive(throttle, turn);
                     }
+                    Event::Message(ClientMessage::XboxPair) => {}
                     Event::Reply(packet) => out.write_all(&packet)?,
                     Event::Close(packet) => return out.write_all(&packet),
                 }
@@ -124,7 +126,7 @@ fn video(stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Result<()>
             out.write_all(&ws::status(viewer.status()))?;
             next_status = Instant::now() + Duration::from_millis(STATUS_INTERVAL_MS.into());
         }
-        if let Some(frame) = viewer.newest()
+        if let Some(frame) = viewer.newest_after(last_sent)
             && window.send(frame.info.seq)
         {
             let start = Instant::now();

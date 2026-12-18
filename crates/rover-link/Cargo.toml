@@ -10,8 +10,12 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+plain-page = []
+
 [dependencies]
-ull-esp-core = { path = "../../../ull-esp-rs/crates/ull-esp-core" }
+ull-esp-core = { path = "../../../ull-esp-rs/crates/ull-esp-core", default-features = false }
 
 [build-dependencies]
 flate2 = "1.1"

@@ -19,7 +19,6 @@
   --edge: #a3adae;
   --skip: #c2321c;
   --lamp: #ffc61a;
-  --gap: 12px;
   --digits: "DIN Alternate", Bahnschrift, "Roboto Condensed", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -227,7 +226,7 @@ fieldset:disabled { opacity: .45; }
   opacity: .5;
 }
 .gp-badge svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
-.gp-badge:empty, .gp-badge span:empty { display: none; }
+.gp-badge span:empty { display: none; }
 .gp-badge[data-state=on] {
   background: var(--ink);
   border-color: var(--ink);
@@ -416,7 +415,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
           </div>
         </div>
         <div class="stick-wrap" id="stick-wrap">
-          <div class="stick" id="stick" role="slider" aria-label="Drive thumbstick" aria-valuetext="0, 0">
+          <div class="stick" id="stick" role="slider" aria-label="Drive thumbstick">
             <div class="stick-cross" aria-hidden="true"></div>
             <div class="stick-dead" aria-hidden="true"></div>
             <div class="stick-puck" id="stick-puck"></div>
@@ -429,7 +428,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
           <button type="button" class="left" id="left" data-throttle="0" data-turn="-1" aria-label="Turn left" title="A / Left">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l8-7v4.5h6v5h-6V19z"/></svg>
           </button>
-          <button type="button" class="stop" id="stop" data-stop="1" aria-label="Stop" title="Space">
+          <button type="button" class="stop" id="stop" aria-label="Stop" title="Space">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
           </button>
           <button type="button" class="right" id="right" data-throttle="0" data-turn="1" aria-label="Turn right" title="D / Right">
@@ -473,7 +472,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
 <script>
 'use strict';
 // The other end of crates/rover-link/src/message.rs.
-const FRAME = 1, STATUS = 2, PONG = 3, STREAM = 4, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84;
+const FRAME = 1, STATUS = 2, PONG = 3, STREAM = 4, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84, XBOX_PAIR = 0x85;
 const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
 const DRIVE_CHANGE_MS = 40, DRIVE_REPEAT_MS = 120;
 
@@ -489,11 +488,11 @@ const SILENCE_MS = 5000;  // the rover sends a status every second
 const STALE_MS = 1000;    // an older picture is marked as not live
 
 let socket = null;
-let attemptAt = 0, heardAt = 0, pingAt = 0, retryAt = 0, retryMs = 0;
+let heardAt = 0, pingAt = 0, retryAt = 0, retryMs = 0;
 let lostAt = performance.now(), failed = false, connected = false, seen = false;
 
 function connect() {
-  attemptAt = heardAt = performance.now();
+  heardAt = performance.now();
   retryAt = 0;
   const ws = socket = new WebSocket(`ws://${location.host}/ws`);
   ws.binaryType = 'arraybuffer';
@@ -521,6 +520,9 @@ function lose() {
   drawn = [];
   lastSeq = null;
   $('controls').disabled = true;
+  xboxSupported = null;
+  xboxState = 'unsupported';
+  updateGpBadge(activeWebGamepad());
   // Quick at first, then every 2 s.
   retryMs = Math.min(2000, retryMs * 2 || 250);
   retryAt = performance.now() + retryMs;
@@ -601,7 +603,7 @@ let drawn = [];           // of the last second: when, latency
 let drawnAt = 0, lastSeq = null;
 
 // One frame decodes at a time, off the main thread, and only the newest
-// waits. A frame is acknowledged when its decoding starts, so a slow phone
+// waits. A frame is acknowledged once its decoding finishes, so a slow phone
 // slows the rover down instead of piling up frames.
 async function decode() {
   const from = socket;
@@ -611,13 +613,17 @@ async function decode() {
     const frame = waiting;
     waiting = null;
     decodeAt = performance.now();
-    sendNumber(ACK, frame.seq);
     try {
-      const image = await createImageBitmap(new Blob([frame.jpeg], { type: 'image/jpeg' }));
+      const image = await createImageBitmap(
+        new Blob([frame.jpeg], { type: 'image/jpeg' }),
+        { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }
+      );
       if (from === socket) draw(frame, image);
       image.close();
     } catch {
       damagedAt = performance.now(); // counts as skipped
+    } finally {
+      if (from === socket) sendNumber(ACK, frame.seq);
     }
   }
   if (decoding === from) decoding = null;
@@ -644,21 +650,25 @@ function draw(frame, image) {
 
 const strip = $('strip').getContext('2d');
 const COLUMN = 4, FULL_MS = 300;
-let columns = 0, colors = {};
+let columns = 0, stripH = 0, colors = {};
 
 function sizeStrip() {
   const canvas = strip.canvas, scale = devicePixelRatio || 1;
-  canvas.width = canvas.clientWidth * scale;
-  canvas.height = canvas.clientHeight * scale;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  stripH = h;
+  canvas.width = w * scale;
+  canvas.height = h * scale;
   strip.setTransform(scale, 0, 0, scale, 0, 0);
-  columns = Math.max(1, Math.floor((canvas.clientWidth + 1) / COLUMN));
+  columns = Math.max(1, Math.floor((w + 1) / COLUMN));
   const css = getComputedStyle(document.documentElement);
   colors = Object.fromEntries(['ink', 'edge', 'skip'].map(n => [n, css.getPropertyValue('--' + n)]));
   for (let i = 0; i < columns; i++) column(i);
 }
 
 function column(index, height = 0, color = '') {
-  const x = (index % columns) * COLUMN, h = strip.canvas.clientHeight;
+  const h = stripH;
+  if (!h) return;
+  const x = (index % columns) * COLUMN;
   strip.clearRect(x, 0, COLUMN, h);
   strip.fillStyle = colors.edge;
   strip.fillRect(x, h - 1, COLUMN, 1);
@@ -672,9 +682,13 @@ function column(index, height = 0, color = '') {
 function sweep(seq, latency) {
   const skipped = lastSeq === null ? 0 : Math.min(columns, (seq - lastSeq - 1) >>> 0);
   for (let i = skipped; i > 0; i--) column(seq - i + columns, 4, colors.skip);
-  const h = strip.canvas.clientHeight;
+  const h = stripH;
   column(seq, Math.max(2, Math.min(h, h * latency / FULL_MS)), colors.ink);
-  for (let i = 1; i <= 5; i++) column(seq + i);
+  if (lastSeq !== null && skipped === 0) {
+    column(seq + 5);
+  } else {
+    for (let i = 1; i <= 5; i++) column(seq + i);
+  }
 }
 
 new ResizeObserver(sizeStrip).observe(strip.canvas);
@@ -771,12 +785,10 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopDrive();
     stopGpLoop();
-    stopXboxPoll();
     if (socket) lose();
   } else {
     reconnect();
     scanGamepads();
-    if (xboxSupported !== false) pollXboxStatus();
   }
 });
 
@@ -815,6 +827,14 @@ function applyStatus(dv) {
       if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', pressed);
     }
   });
+  const xboxCode = dv.getUint8(7);
+  const nextXboxSupported = xboxCode > 0;
+  const nextXboxState = ['unsupported', 'idle', 'scanning', 'connecting', 'connected'][xboxCode] || 'unsupported';
+  if (nextXboxSupported !== xboxSupported || nextXboxState !== xboxState) {
+    xboxSupported = nextXboxSupported;
+    xboxState = nextXboxState;
+    updateGpBadge(activeWebGamepad());
+  }
 }
 
 function showQuality(value) {
@@ -846,7 +866,14 @@ function toggleKey(field, key) {
 for (const [field, key] of keys) {
   key.addEventListener('click', () => toggleKey(field, key));
 }
-$('flash-drive').addEventListener('click', () => toggleKey(FLASH, $('flash')));
+$('flash-drive').addEventListener('pointerdown', e => {
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  e.preventDefault();
+  toggleKey(FLASH, $('flash'));
+});
+$('flash-drive').addEventListener('click', e => {
+  if (e.detail === 0) toggleKey(FLASH, $('flash'));
+});
 
 // ---- Mode tabs and driving
 
@@ -855,9 +882,9 @@ const heldKeys = new Set();
 const heldPointers = new Map();
 let curThrottle = 0, curTurn = 0, sentThrottle = 0, sentTurn = 0;
 let driveTimer = 0, driveTimerMode = 0, lastDriveSentAt = 0;
-let stickPointerId = null, stickX = 0, stickY = 0, stickRawX = 0, stickRawY = 0;
+let stickPointerId = null, stickX = 0, stickY = 0, stickRawX = 0, stickRawY = 0, stickBox = null;
 let gpActiveIndex = null, gpPrevButtons = [], gpRaf = 0, gpHintTimer = 0, gpEStop = false;
-let xboxSupported = null, xboxState = 'idle', xboxPollTimer = 0;
+let xboxSupported = null, xboxState = 'unsupported';
 const gpDrive = { x: 0, y: 0, nonZero: false };
 const stickEl = $('stick'), puckEl = $('stick-puck');
 const padDirs = [
@@ -889,12 +916,15 @@ function setDriveInput(next) {
   if (next === driveInput) return;
   resetStick();
   heldPointers.clear();
+  paintPad(0, 0);
+  paintStick(0, 0, false);
   driveInput = next;
   const isStick = driveInput === 'stick';
   $('mode-stick').setAttribute('aria-pressed', String(isStick));
   $('mode-pad').setAttribute('aria-pressed', String(!isStick));
   $('stick-wrap').hidden = !isStick;
   $('pad').hidden = isStick;
+  if (isStick) measureStick();
   syncDrive(true);
 }
 
@@ -961,10 +991,23 @@ function paintPad(dy, dx) {
   }
 }
 
+function measureStick() {
+  const rect = stickEl.getBoundingClientRect();
+  if (!rect.width) { stickBox = null; return null; }
+  const puckW = puckEl.offsetWidth || rect.width * 0.33;
+  stickBox = {
+    cx: rect.left + rect.width / 2,
+    cy: rect.top + rect.height / 2,
+    maxR: Math.max(1, (rect.width - puckW) / 2),
+  };
+  return stickBox;
+}
+
+new ResizeObserver(measureStick).observe(stickEl);
+
 function paintStick(vx, vy, live) {
-  const w = stickEl.clientWidth;
-  if (!w) return;
-  const maxR = Math.max(1, (w - (puckEl.offsetWidth || w * 0.33)) / 2);
+  const maxR = (stickBox || measureStick())?.maxR;
+  if (!maxR) return;
   const r = Math.hypot(vx, vy);
   const px = r > 1 ? vx / r : vx;
   const py = r > 1 ? vy / r : vy;
@@ -1058,10 +1101,10 @@ function stopDrive(force = false) {
 }
 
 function updateStickFromEvent(e) {
-  const rect = stickEl.getBoundingClientRect();
-  const maxR = Math.max(1, (rect.width - (puckEl.offsetWidth || rect.width * 0.33)) / 2);
-  let nx = (e.clientX - (rect.left + rect.width / 2)) / maxR;
-  let ny = -(e.clientY - (rect.top + rect.height / 2)) / maxR;
+  const box = stickBox || measureStick();
+  if (!box) return;
+  let nx = (e.clientX - box.cx) / box.maxR;
+  let ny = -(e.clientY - box.cy) / box.maxR;
   const r = Math.hypot(nx, ny);
   if (r > 1) {
     nx /= r;
@@ -1089,6 +1132,7 @@ stickEl.addEventListener('pointerdown', e => {
   try { stickEl.setPointerCapture(e.pointerId); } catch {}
   stickPointerId = e.pointerId;
   stickEl.dataset.active = 'true';
+  measureStick();
   updateStickFromEvent(e);
   syncDrive();
 });
@@ -1147,7 +1191,7 @@ function stepSpeed(delta) {
 
 $('speed').addEventListener('input', () => {
   $('speed-out').textContent = `${$('speed').value}%`;
-  if (curThrottle || curTurn) syncDrive(true);
+  syncDrive();
 });
 
 const DRIVE_KEYS = {
@@ -1207,48 +1251,13 @@ function shapeAxis(raw, dead) {
 
 function shapeTrigger(raw, dead = 0.05) {
   if (raw <= dead) return 0;
-  return Math.min(1, (raw - dead) / (1 - dead));
+  const u = Math.min(1, (raw - dead) / (1 - dead));
+  return 0.5 * u + 0.5 * u * u * u;
 }
 
 function activeWebGamepad() {
   if (gpActiveIndex === null) return null;
   return safeGetGamepads().find(p => p && p.connected && p.index === gpActiveIndex) || null;
-}
-
-function stopXboxPoll() {
-  if (xboxPollTimer) {
-    clearTimeout(xboxPollTimer);
-    xboxPollTimer = 0;
-  }
-}
-
-function scheduleXboxPoll(ms) {
-  stopXboxPoll();
-  if (document.hidden || xboxSupported === false) return;
-  xboxPollTimer = setTimeout(pollXboxStatus, ms);
-}
-
-async function pollXboxStatus() {
-  xboxPollTimer = 0;
-  if (document.hidden || xboxSupported === false) return;
-  try {
-    const res = await fetch('/xbox/status', { cache: 'no-store' });
-    if (res.status === 404 || res.status === 501) {
-      xboxSupported = false;
-      updateGpBadge(activeWebGamepad());
-      return;
-    }
-    if (res.ok) {
-      const data = await res.json();
-      xboxSupported = true;
-      xboxState = data.state || 'idle';
-      updateGpBadge(activeWebGamepad());
-      if (xboxState === 'scanning' || xboxState === 'connecting') scheduleXboxPoll(1500);
-      else if (xboxState === 'connected') scheduleXboxPoll(2000);
-    }
-  } catch {
-    if (xboxSupported) scheduleXboxPoll(2000);
-  }
 }
 
 function updateGpBadge(gp, hint = '') {
@@ -1330,8 +1339,8 @@ function pollGamepad() {
   if (gp.index !== gpActiveIndex) {
     gpActiveIndex = gp.index;
     gpPrevButtons = [];
+    updateGpBadge(gp);
   }
-  updateGpBadge(gp);
 
   const btns = gp.buttons || [];
   const pressed = i => Boolean(btns[i]?.pressed);
@@ -1368,22 +1377,16 @@ function pollGamepad() {
   gpRaf = requestAnimationFrame(pollGamepad);
 }
 
-$('gp-badge').addEventListener('click', async () => {
+$('gp-badge').addEventListener('click', () => {
   if (scanGamepads()) return;
-  if (xboxSupported !== false) {
-    try {
-      const res = await fetch('/xbox/pair', { method: 'POST', cache: 'no-store' });
-      if (res.ok) {
-        const data = await res.json();
-        xboxSupported = true;
-        xboxState = data.state || 'scanning';
-        clearTimeout(gpHintTimer);
-        updateGpBadge(null);
-        scheduleXboxPoll(1500);
-        return;
-      }
-      if (res.status === 404 || res.status === 501) xboxSupported = false;
-    } catch {}
+  if (connected && xboxSupported) {
+    send(new Uint8Array([XBOX_PAIR, 0, 0, 0]));
+    if (xboxState === 'idle' || xboxState === 'connected') {
+      xboxState = 'scanning';
+      clearTimeout(gpHintTimer);
+      updateGpBadge(null);
+    }
+    return;
   }
   const msg = !window.isSecureContext
     ? 'HTTPS needed'
@@ -1417,13 +1420,20 @@ addEventListener('gamepaddisconnected', e => {
   }
 });
 
+function onLayoutChange() {
+  resetStick();
+  stickBox = null;
+  syncDrive(true);
+}
+addEventListener('orientationchange', onLayoutChange);
+matchMedia('(min-aspect-ratio: 1/1)').addEventListener('change', onLayoutChange);
+
 addEventListener('focus', () => scanGamepads());
 addEventListener('blur', () => stopDrive());
-addEventListener('pagehide', () => { stopDrive(); stopGpLoop(); stopXboxPoll(); });
+addEventListener('pagehide', () => { stopDrive(); stopGpLoop(); });
 
 updateGpBadge(null);
 scanGamepads();
-pollXboxStatus();
 sizeStrip();
 connect();
 </script>

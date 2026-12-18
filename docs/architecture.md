@@ -12,13 +12,13 @@ The video worked but stopped now and then for 1 to 3 s; see
 
 | Repository | Owns |
 |---|---|
-| [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs) | device drivers: `ull-ov2640` / `ull-ov3660` camera sensors, `ull-l298n` H-bridge motor driver |
+| [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs) | device drivers: `ull-ov2640` / `ull-ov3660` camera sensors, `ull-l298n` H-bridge motor driver, `ull-xbox-ble` Xbox BLE HOGP parser/mapper |
 | [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs) | `ull-esp-core` (host-testable HTTP/1.1 negotiation, RFC 6455 WebSocket codec, `SendWindow`, `AdaptiveQuality`, `GapWatch`, `Recovery`, `AcceptSlots`, DHCP/setup), `ull-esp-platform` (dual-core runtime, `SystemHealth`, `DualPwm` + `force_mcpwm0_outputs_low`, `RWDT` hardware watchdog, SoftAP/Station `WifiLink`, tiered `SocketPoolConfig`, `TcpAcceptPool`, `TurnScheduler`, `TrackedWriter`, `SeatPool`, `WsSession`), and `ull-esp-board-esp32-cam` (AI-Thinker ESP32-CAM pin map, `Evenodd` coherent PSRAM, managed cross-core `CameraHandle`) |
 | this one | the rover application: viewer UI, rover wire messages, differential steering, and thin ESP32-CAM motor/server glue |
 
 | Crate here | Job |
 |---|---|
-| `crates/rover-link` | rover HTML/JS viewer (`PAGE` / `PAGE_GZIP`), binary wire messages (`0x01..0x04`, `0x81..0x84`), and thin HTTP/WebSocket wrappers over `ull-esp-core`; no I/O, no allocation |
+| `crates/rover-link` | rover HTML/JS viewer (`PAGE_GZIP`, plus opt-in `plain-page` `PAGE`), binary wire messages (`0x01..0x04`, `0x81..0x85`), and thin HTTP/WebSocket wrappers over `ull-esp-core`; no I/O, no allocation |
 | `crates/rover-drive` | differential steering math (`Drive::mix`) |
 | `firmware` | thin ESP32-CAM application: `ull-rover` (camera, Wi-Fi, HTTP/WebSocket handler, and driving) and `wheel-test` (standalone motor direction test) |
 | `tools/rover-mock` | the same server on a PC |
@@ -45,8 +45,10 @@ also carries settings, clock samples and the drive commands.
 
 ## Protocol
 
-`GET /` returns the page (pre-compressed with gzip when `Accept-Encoding`
-offers it: 9.3 KB instead of 29.4 KB), `GET /ws` becomes a WebSocket. An
+`GET /` returns the minified, gzip-compressed viewer page (`12,244 B` gzipped from
+`42,530 B` minified / `47,494 B` source; firmware omits the uncompressed `PAGE`
+unless `rover-link/plain-page` is enabled and answers `406 Not Acceptable` if
+`Accept-Encoding` excludes `gzip`), and `GET /ws` upgrades to a WebSocket. An
 `Origin` other than the rover itself is refused. Each message is one binary
 WebSocket message: a kind byte, then little-endian fields. `-` is a zero byte.
 Receivers skip kinds they do not know.
@@ -54,13 +56,14 @@ Receivers skip kinds they do not know.
 | Kind | Sent by | Bytes after the kind |
 |---|---|---|
 | `0x01` frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG |
-| `0x02` status | rover | RSSI `i8` dBm, captured fps × 10 `u16`, size, quality, toggles, `-` |
+| `0x02` status | rover | RSSI `i8` dBm, captured fps × 10 `u16`, size, quality, toggles, xbox `u8` |
 | `0x03` pong | rover | `- - -`, token `u32`, device clock `u64` µs |
 | `0x04` stream frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG, 1-byte trailer (`0x00` valid, `0x01` aborted) |
 | `0x81` acknowledge | page | `- - -`, sequence `u32` |
 | `0x82` ping | page | `- - -`, token `u32` |
 | `0x83` set | page | field, value, `-` |
 | `0x84` drive | page | `- - -`, throttle `i16`, turn `i16` |
+| `0x85` xbox pair | page | `- - -` |
 
 - `0x04` is sent as an RFC 6455 fragmented binary WebSocket message (`FIN=0,
   opcode=Binary` carrying the 16-byte header and initial JPEG chunk, zero or
@@ -81,6 +84,10 @@ Receivers skip kinds they do not know.
 - Fields: 0 size (0 QVGA, 1 VGA, 2 SVGA, 3 XGA, 4 UXGA), 1 quality (4 to 40,
   lower is finer), 2 mirror, 3 flip, 4 flash (0 or 1). Toggle bits: 0 mirror,
   1 flip, 2 flash.
+- `xbox` (byte 7 of `0x02`): `0` unsupported (Web Gamepad API only), `1` idle
+  (`Pair Xbox`), `2` scanning, `3` connecting, `4` connected (`Xbox · BLE`).
+  Tapping the controller badge sends `0x85` over `/ws` to start or refresh a
+  30-second BLE scan.
 - `throttle` (forward) and `turn` (to the right) each run from `-1000` to
   `1000`; values outside that range are rejected. While a drive control is held
   the page sends `0x84` on change and every 120 ms, then `(0, 0)` at once when
@@ -115,8 +122,9 @@ WebSocket session drivers live in `ull-esp-platform` and
 |---|---|---|
 | `main.rs` | Core 0 + Core 1 | emergency `MCPWM0` shutdown hook, dual-core `Evenodd` PSRAM boot, SoftAP / `home-wifi` (`into_station_or_setup` portal fallback), `RWDT` hardware watchdog, and 5 s `SystemHealth` log |
 | `motors.rs` | Core 1 (`AppCpu`) | two `ull-l298n` channels on `MCPWM0` via `ull_esp_platform::mcpwm::DualPwm` (`GPIO14`/`15` left, `GPIO13`/`12` right) |
-| `drive.rs` | Core 1 (`AppCpu`) | single-driver arbitration, `(0, 0)` stop override, disconnect / zero-client `stop_all()`, 500 ms deadman timer, and `drive::PULSE` |
-| `server.rs` | Core 0 (`ProCpu`) | thin rover HTTP/WebSocket handler over `TcpAcceptPool`, `TurnScheduler`, `SeatPool`, `WsSession`, and `CameraHandle<2>` |
+| `drive.rs` | Core 1 (`AppCpu`) | single-driver arbitration, torque floor + slew limiter (`20 ms` reversal dead-time), latched `estop()`, `(0, 0)` stop override, `stop_wifi()` / `stop_all()`, 500 ms deadman timer, and `drive::PULSE` |
+| `server.rs` | Core 0 (`ProCpu`) | thin rover HTTP/WebSocket handler over `TcpAcceptPool`, `TurnScheduler`, `SeatPool`, `WsSession`, and `CameraHandle<2>`, keeping `frame()` / `stream_frame()` futures alive across `Ack`/`Ping`/`Status`/`Drained` wakes |
+| `xbox.rs` | Core 0 (`ProCpu`) | opt-in (`--features xbox-ble`) Xbox Series X\|S / BLE-updated One S HOGP central over `trouble-host` + `ull-xbox-ble` + `esp-radio` coex |
 | `wheel_test.rs` | Core 0 (`ProCpu`) | standalone single-core wheel direction test binary |
 
 ### Dual-core split, coherent PSRAM, and `RWDT` watchdog
@@ -211,7 +219,7 @@ concurrent page loads or browser preconnects.
 | What | Limit |
 |---|---|
 | Viewers | 2; a third gets `503` and its page keeps trying |
-| Connections | 6, so pages load while two videos run |
+| Connections | 6 default (`4` under `--features xbox-ble`), so pages load while two videos run |
 | Getting one message out | 5 s, then the viewer is dropped |
 | Viewer silence | 5 s |
 | JPEG size | 629 KB; a larger frame is dropped and counted in the log |
@@ -323,7 +331,12 @@ Safety layers:
   viewer sending `(0, 0)` stops the motors at once.
 - **Disconnect and zero-client stop**: when a viewer's WebSocket closes or fails
   `server.rs` calls `drive::release(viewer)`, and when the SoftAP client count
-  drops to zero `server.rs` calls `drive::stop_all()` immediately.
+  drops to zero `server.rs` calls `drive::stop_wifi()` immediately (stopping any
+  Wi-Fi driver while leaving an active Xbox BLE controller driving).
+- **Latched E-stop (`B` button)**: holding `B` on an Xbox BLE controller calls
+  `drive::estop(XBOX_DRIVER_ID, true)`, stopping the wheels immediately and
+  rejecting non-zero drive commands from any viewer until `B` is released or the
+  controller disconnects.
 - **Quiet log**: only transitions (start, stop, deadman timeout, driver
   disconnect) are logged, never the 120 ms heartbeats.
 
@@ -364,22 +377,29 @@ SoftAP mode or the router's RSSI in `home-wifi` station mode.
 From the linked dual-core image (`opt-level = 2`, with `rover-link`, `smoltcp`,
 and `ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
 
-- Workers `0` and `1` (matching the 2-viewer limit) sit in the primary internal
-  SRAM tier of `SocketPoolConfig` (`24 KiB` TX + `2 KiB` RX each, allocated via
-  `ull_esp_platform::heap::internal_buffer` from the `64 KiB` `.bss` + `96 KiB`
-  reclaimed `dram2` internal heap) so JPEG copies and TCP checksums/retransmits
-  avoid external SPI PSRAM wait states, while WebSocket session futures are
-  boxed only for the `<= 2` active viewer seats to keep static `.bss` task pools
-  compact and leave ample Core 0 `.stack` headroom in both SoftAP and
-  `home-wifi` builds.
-- The rest of internal SRAM serves `esp-radio` Wi-Fi buffers, Core 0's `.stack`,
+- **Default build**: workers `0` and `1` (matching the 2-viewer limit) sit in the
+  primary internal SRAM tier of `SocketPoolConfig` (`24 KiB` TX + `2 KiB` RX
+  each, allocated via `ull_esp_platform::heap::internal_buffer` from the
+  `64 KiB` `.bss` + `96 KiB` reclaimed `dram2` internal heap) so JPEG copies and
+  TCP checksums/retransmits avoid external SPI PSRAM wait states, while
+  WebSocket session futures are boxed only for the `<= 2` active viewer seats.
+  Four overflow sockets (`2..6`) use `32 KiB` TX + `2 KiB` RX buffers in PSRAM.
+- **`--features xbox-ble` coex build**: reserves `64 KiB` DRAM for the ESP32 BT
+  controller (`ESP_HAL_BT_RESERVED_DRAM`), uses `init_default_heap_sized!(8 * 1024)`
+  plus the `96 KiB` reclaimed `dram2_seg` internal heap, trims `trouble-host` to
+  `MAX_CONNS = 1, MAX_CHANNELS = 0, MAX_ADV_SETS = 0, MAX_BONDS = 2` with
+  `AdvMatcherCache<BdAddr, 16>`, and configures `WORKERS = 4` with `1` primary
+  internal-SRAM socket (`16 KiB` TX + `2 KiB` RX) and `3` PSRAM overflow sockets
+  (`16 KiB` TX + `2 KiB` RX), leaving `25,296 B` Core 0 `.stack` headroom and
+  a `1,314,768 B` flash app image.
+- The rest of internal SRAM serves `esp-radio` Wi-Fi/BLE buffers, Core 0's `.stack`,
   and Core 1's `8 KiB` `AppCpu` stack. `SystemHealth::snapshot()` tracks
   internal/PSRAM free bytes, the lowest internal SRAM watermark, and both cores'
   painted stack high-water marks; `server.rs` samples `heap::free_internal()` at
   most once every 250 ms per viewer.
 - All 4 MiB of coherent `Evenodd` PSRAM are available for the three camera frame
-  buffers (~1.9 MB), the 2 KiB HTTP request scratch buffers, and the four
-  overflow sockets' buffers (`32 KiB` TX + `2 KiB` RX each).
+  buffers (~1.9 MB), the 2 KiB HTTP request scratch buffers, and the overflow
+  sockets' buffers.
 
 ## Measurements
 

@@ -10,6 +10,7 @@ const ACK: u8 = 0x81;
 const PING: u8 = 0x82;
 const SET: u8 = 0x83;
 const DRIVE: u8 = 0x84;
+const XBOX_PAIR: u8 = 0x85;
 
 /// Final trailer byte of a complete, valid `0x04` cut-through stream frame.
 pub const STREAM_VALID: u8 = 0x00;
@@ -169,6 +170,42 @@ impl FrameInfo {
     }
 }
 
+/// Xbox BLE controller connection state carried in byte 7 of
+/// [`ServerMessage::Status`] (`0x02`).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum XboxStatus {
+    /// Firmware built without `xbox-ble` (Web Gamepad API only).
+    #[default]
+    Unsupported = 0,
+    /// Idle, ready for on-demand pairing via [`ClientMessage::XboxPair`].
+    Idle = 1,
+    /// Actively scanning for an Xbox BLE controller.
+    Scanning = 2,
+    /// Connecting and pairing with a discovered Xbox controller.
+    Connecting = 3,
+    /// Xbox BLE controller connected and driving.
+    Connected = 4,
+}
+
+impl XboxStatus {
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Idle,
+            2 => Self::Scanning,
+            3 => Self::Connecting,
+            4 => Self::Connected,
+            _ => Self::Unsupported,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Sent on connect, after each change of settings, and every
 /// [`STATUS_INTERVAL_MS`](crate::STATUS_INTERVAL_MS).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -179,6 +216,8 @@ pub struct Status {
     /// Signal in dBm, `None` when the radio does not report it.
     pub rssi: Option<i8>,
     pub settings: Settings,
+    /// Direct Xbox BLE controller status (`Unsupported` when compiled out).
+    pub xbox: XboxStatus,
 }
 
 /// From the rover.
@@ -203,7 +242,7 @@ impl Status {
     pub const LEN: usize = 8;
 
     /// Kind, RSSI (0 is unknown), fps (2 bytes), size, quality, toggle bits,
-    /// zero.
+    /// Xbox BLE status.
     #[must_use]
     pub fn encode(self) -> [u8; Self::LEN] {
         let fps = self.capture_fps_x10.to_le_bytes();
@@ -217,7 +256,7 @@ impl Status {
             set.size as u8,
             set.quality.get(),
             toggles,
-            0,
+            self.xbox.as_u8(),
         ]
     }
 }
@@ -250,7 +289,7 @@ impl<'a> ServerMessage<'a> {
                     _ => Err(DecodeError::Invalid),
                 }
             }
-            [STATUS, rssi, f0, f1, size, quality, toggles, _, ..] => Ok(Self::Status(Status {
+            [STATUS, rssi, f0, f1, size, quality, toggles, xbox, ..] => Ok(Self::Status(Status {
                 capture_fps_x10: u16::from_le_bytes([f0, f1]),
                 rssi: Some(i8::from_le_bytes([rssi])).filter(|&rssi| rssi != 0),
                 settings: Settings {
@@ -260,6 +299,7 @@ impl<'a> ServerMessage<'a> {
                     flip: toggles & 2 != 0,
                     flash: toggles & 4 != 0,
                 },
+                xbox: XboxStatus::from_u8(xbox),
             })),
             [PONG, _, _, _, ref rest @ ..] => {
                 let (token, device_us, _) = split_words(rest)?;
@@ -288,13 +328,15 @@ pub enum ClientMessage {
         throttle: i16,
         turn: i16,
     },
+    /// Triggers an on-demand Xbox BLE scan / re-pair (`0x85`).
+    XboxPair,
 }
 
 impl ClientMessage {
     pub const MAX_LEN: usize = 8;
 
-    /// Kind, 3 zero bytes, number or two `i16`s; or kind, field, value, zero.
-    /// The second is the length used.
+    /// Kind, 3 zero bytes, number or two `i16`s; or kind, field, value, zero;
+    /// or `XboxPair` (`[0x85, 0, 0, 0]`). The second is the length used.
     #[must_use]
     pub fn encode(self) -> ([u8; Self::MAX_LEN], usize) {
         let number = |kind, value: u32| {
@@ -313,6 +355,7 @@ impl ClientMessage {
                 let [r0, r1] = turn.to_le_bytes();
                 ([DRIVE, 0, 0, 0, t0, t1, r0, r1], 8)
             }
+            Self::XboxPair => ([XBOX_PAIR, 0, 0, 0, 0, 0, 0, 0], 4),
         }
     }
 
@@ -338,7 +381,8 @@ impl ClientMessage {
                     Err(DecodeError::Invalid)
                 }
             }
-            [] | [ACK | PING | SET | DRIVE, ..] => Err(DecodeError::Short),
+            [XBOX_PAIR, _, _, _, ..] => Ok(Self::XboxPair),
+            [] | [ACK | PING | SET | DRIVE | XBOX_PAIR, ..] => Err(DecodeError::Short),
             _ => Err(DecodeError::Unknown),
         }
     }
@@ -375,6 +419,7 @@ mod tests {
             flip: false,
             flash: true,
         },
+        xbox: XboxStatus::Connected,
     };
 
     /// The page reads and writes these offsets by hand, so the bytes are
@@ -397,7 +442,7 @@ mod tests {
             .encode_stream(),
             [4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
-        assert_eq!(STATUS_SAMPLE.encode(), [2, 199, 253, 0, 4, 40, 0b101, 0]);
+        assert_eq!(STATUS_SAMPLE.encode(), [2, 199, 253, 0, 4, 40, 0b101, 4]);
         assert_eq!(
             encode_pong(1, 2),
             [3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
@@ -429,6 +474,11 @@ mod tests {
                 turn: -450
             })
         );
+        assert_eq!(ClientMessage::XboxPair.encode(), ([0x85, 0, 0, 0, 0, 0, 0, 0], 4));
+        assert_eq!(
+            ClientMessage::decode(&[0x85, 0, 0, 0]),
+            Ok(ClientMessage::XboxPair)
+        );
     }
 
     #[test]
@@ -453,6 +503,7 @@ mod tests {
                 throttle: -DRIVE_MAX,
                 turn: DRIVE_MAX,
             },
+            ClientMessage::XboxPair,
         ] {
             let (bytes, len) = message.encode();
             assert_eq!(ClientMessage::decode(&bytes[..len]), Ok(message));
@@ -490,6 +541,7 @@ mod tests {
                 throttle: 600,
                 turn: -600,
             },
+            ClientMessage::XboxPair,
         ] {
             let (bytes, len) = message.encode();
             for cut in 0..len {
@@ -561,6 +613,40 @@ mod tests {
             ServerMessage::decode(&status.encode()),
             Ok(ServerMessage::Status(status))
         );
+    }
+
+    #[test]
+    fn status_byte_7_encodes_and_decodes_xbox_status() {
+        for (raw, expected) in [
+            (0, XboxStatus::Unsupported),
+            (1, XboxStatus::Idle),
+            (2, XboxStatus::Scanning),
+            (3, XboxStatus::Connecting),
+            (4, XboxStatus::Connected),
+            (99, XboxStatus::Unsupported),
+        ] {
+            let mut raw_bytes = STATUS_SAMPLE.encode();
+            raw_bytes[7] = raw;
+            let Ok(ServerMessage::Status(decoded)) = ServerMessage::decode(&raw_bytes) else {
+                panic!("expected Status");
+            };
+            assert_eq!(decoded.xbox, expected);
+        }
+        for variant in [
+            XboxStatus::Unsupported,
+            XboxStatus::Idle,
+            XboxStatus::Scanning,
+            XboxStatus::Connecting,
+            XboxStatus::Connected,
+        ] {
+            let status = Status {
+                xbox: variant,
+                ..STATUS_SAMPLE
+            };
+            let encoded = status.encode();
+            assert_eq!(encoded[7], variant.as_u8());
+            assert_eq!(ServerMessage::decode(&encoded), Ok(ServerMessage::Status(status)));
+        }
     }
 
     #[test]

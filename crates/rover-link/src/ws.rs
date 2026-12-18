@@ -257,6 +257,7 @@ mod tests {
             capture_fps_x10: 250,
             rssi: Some(-55),
             settings: crate::Settings::default(),
+            xbox: crate::XboxStatus::Scanning,
         };
         let status_pkt = status(st);
         let (_, ss) = FrameHeader::parse(&status_pkt).unwrap().unwrap();

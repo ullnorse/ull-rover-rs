@@ -6,25 +6,43 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
-use rover_drive::Drive;
+use rover_drive::{DEFAULT_SLEW_TICK_MS, Drive, DriveTuning, SlewLimiter};
 use rover_link::{
     AdaptiveQuality, DRIVE_DEADMAN_MS, FrameInfo, FrameSize, Quality, Setting, Settings, Status,
+    XboxStatus,
 };
 
 use crate::link::sleep_until;
 use crate::picture::Picture;
 
+pub const VIEWERS: usize = 2;
 const DEADMAN: Duration = Duration::from_millis(DRIVE_DEADMAN_MS as u64);
+const SLEW_TICK: Duration = Duration::from_millis(DEFAULT_SLEW_TICK_MS);
 
 pub struct Frame {
     pub info: FrameInfo,
     pub jpeg: Vec<u8>,
 }
 
-/// Motor ownership and deadman watchdog, matching `firmware/src/drive.rs`.
-#[derive(Default)]
+/// Motor ownership, torque floor, slew limiter, and deadman watchdog, matching
+/// `firmware/src/drive.rs`.
 struct DriveState {
     active: Option<(usize, Drive, Instant)>,
+    tuning: DriveTuning,
+    slew: SlewLimiter,
+    last_step: Option<Instant>,
+}
+
+impl Default for DriveState {
+    fn default() -> Self {
+        let tuning = DriveTuning::DEFAULT;
+        Self {
+            active: None,
+            tuning,
+            slew: SlewLimiter::from_tuning(tuning),
+            last_step: None,
+        }
+    }
 }
 
 impl DriveState {
@@ -34,6 +52,8 @@ impl DriveState {
             if self.active.take().is_some() {
                 println!("viewer {viewer}: drive stopped");
             }
+            self.slew.reset();
+            self.last_step = None;
             return;
         }
         if let Some((owner, _, until)) = self.active
@@ -47,10 +67,11 @@ impl DriveState {
             .is_none_or(|(owner, _, until)| now >= until || owner != viewer);
         self.active = Some((viewer, drive, now + DEADMAN));
         if started {
+            let floored = self.tuning.apply_floor(drive);
             println!(
                 "viewer {viewer}: drive left {}, right {}",
-                drive.left(),
-                drive.right()
+                floored.left(),
+                floored.right()
             );
         }
     }
@@ -60,6 +81,8 @@ impl DriveState {
             && owner == viewer
         {
             self.active = None;
+            self.slew.reset();
+            self.last_step = None;
             println!("viewer {viewer}: disconnected, drive stopped");
         }
     }
@@ -69,9 +92,32 @@ impl DriveState {
             && now >= until
         {
             self.active = None;
+            self.slew.reset();
+            self.last_step = None;
             println!("viewer {owner}: drive stopped, no command for {DRIVE_DEADMAN_MS} ms");
+            return Drive::STOP;
         }
-        self.active.map_or(Drive::STOP, |(_, drive, _)| drive)
+        let Some((_, raw_drive, _)) = self.active else {
+            self.slew.reset();
+            self.last_step = None;
+            return Drive::STOP;
+        };
+        let floored = self.tuning.apply_floor(raw_drive);
+        let advance = self
+            .last_step
+            .is_none_or(|t| now.saturating_duration_since(t) >= SLEW_TICK);
+        let prev = self.slew.current();
+        let next = self.slew.step_with_tick(floored, advance);
+        let reversed_to_zero = (prev.left() != 0 && next.left() == 0 && floored.left() != 0)
+            || (prev.right() != 0 && next.right() == 0 && floored.right() != 0);
+        if next != floored {
+            if reversed_to_zero || advance || self.last_step.is_none() {
+                self.last_step = Some(now);
+            }
+        } else {
+            self.last_step = None;
+        }
+        next
     }
 }
 
@@ -110,20 +156,23 @@ impl Camera {
         Self(shared)
     }
 
-    /// Capture runs while a viewer exists.
-    pub fn viewer(&self) -> Viewer<'_> {
+    /// Capture runs while a viewer exists (at most [`VIEWERS`] concurrently).
+    pub fn viewer(&self) -> Option<Viewer<'_>> {
         let id = {
             let mut state = self.0.state();
+            if state.viewers >= VIEWERS {
+                return None;
+            }
             let id = state.next_viewer;
             state.next_viewer = state.next_viewer.wrapping_add(1);
             state.viewers += 1;
             id
         };
         self.0.changed.notify_all();
-        Viewer {
+        Some(Viewer {
             shared: &self.0,
             id,
-        }
+        })
     }
 }
 
@@ -173,11 +222,17 @@ impl Viewer<'_> {
             capture_fps_x10: state.fps_x10,
             rssi: self.shared.signal.map(|middle| middle + walk as i8),
             settings: state.settings,
+            xbox: XboxStatus::Unsupported,
         }
     }
 
-    pub fn newest(&self) -> Option<Arc<Frame>> {
-        self.shared.state().newest.clone()
+    pub fn newest_after(&self, last_seq: Option<u32>) -> Option<Arc<Frame>> {
+        let state = self.shared.state();
+        let frame = state.newest.as_ref()?;
+        if last_seq == Some(frame.info.seq) {
+            return None;
+        }
+        Some(Arc::clone(frame))
     }
 
     pub fn viewers(&self) -> usize {
@@ -293,21 +348,25 @@ mod tests {
         let t0 = Instant::now();
         let mut drive = DriveState::default();
 
+        // 600 maps via DriveTuning::DEFAULT (floor 400) to 760, slewing 400 -> 520 -> 640 -> 760.
         drive.set(0, 600, 0, t0);
-        assert_eq!(drive.current(t0), Drive::new(600, 600));
+        assert_eq!(drive.current(t0), Drive::new(400, 400));
+        assert_eq!(drive.current(t0 + SLEW_TICK), Drive::new(520, 520));
+        assert_eq!(drive.current(t0 + SLEW_TICK * 2), Drive::new(640, 640));
+        assert_eq!(drive.current(t0 + SLEW_TICK * 3), Drive::new(760, 760));
 
         // Another viewer cannot hijack non-zero driving while viewer 0 is live.
         drive.set(1, -600, 0, t0 + Duration::from_millis(100));
         assert_eq!(
             drive.current(t0 + Duration::from_millis(100)),
-            Drive::new(600, 600)
+            Drive::new(760, 760)
         );
 
         // Disconnecting the spectator leaves viewer 0 driving.
         drive.release(1);
         assert_eq!(
             drive.current(t0 + Duration::from_millis(150)),
-            Drive::new(600, 600)
+            Drive::new(760, 760)
         );
 
         // Any viewer sending (0, 0) stops immediately.
@@ -315,23 +374,34 @@ mod tests {
         assert_eq!(drive.current(t0 + Duration::from_millis(200)), Drive::STOP);
 
         // Viewer 1 can now take control; deadman stops after DRIVE_DEADMAN_MS.
-        drive.set(1, 0, 600, t0 + Duration::from_millis(250));
+        let t1 = t0 + Duration::from_millis(250);
+        drive.set(1, 0, 600, t1);
+        assert_eq!(drive.current(t1), Drive::new(400, -400));
         assert_eq!(
-            drive.current(t0 + Duration::from_millis(250 + u64::from(DRIVE_DEADMAN_MS) - 1)),
-            Drive::new(600, -600)
+            drive.current(t1 + Duration::from_millis(u64::from(DRIVE_DEADMAN_MS) - 1)),
+            Drive::new(520, -520)
         );
         assert_eq!(
-            drive.current(t0 + Duration::from_millis(250 + u64::from(DRIVE_DEADMAN_MS))),
+            drive.current(t1 + Duration::from_millis(u64::from(DRIVE_DEADMAN_MS))),
             Drive::STOP
         );
 
         // Disconnecting the active driver stops immediately.
-        drive.set(2, -500, 0, t0 + Duration::from_millis(900));
-        assert_eq!(
-            drive.current(t0 + Duration::from_millis(950)),
-            Drive::new(-500, -500)
-        );
+        let t2 = t0 + Duration::from_millis(900);
+        drive.set(2, -500, 0, t2);
+        assert_eq!(drive.current(t2), Drive::new(-400, -400));
         drive.release(2);
-        assert_eq!(drive.current(t0 + Duration::from_millis(950)), Drive::STOP);
+        assert_eq!(drive.current(t2 + Duration::from_millis(50)), Drive::STOP);
+    }
+
+    #[test]
+    fn enforces_max_two_viewers() {
+        let camera = Camera::start(10, None);
+        let v0 = camera.viewer().expect("first viewer");
+        let v1 = camera.viewer().expect("second viewer");
+        assert!(camera.viewer().is_none(), "third viewer must be refused");
+        drop(v0);
+        let _v2 = camera.viewer().expect("slot freed after drop");
+        drop(v1);
     }
 }

@@ -3,29 +3,32 @@
 
 use core::cell::RefCell;
 use core::future::pending;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-use bt_hci::param::{FilterDuplicates, LeAdvEventKind, LeAdvReportsIter};
+use bt_hci::param::{BdAddr, FilterDuplicates, LeAdvEventKind, LeAdvReportsIter};
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+use embassy_sync::watch::{DynReceiver, Watch};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::BT;
+use rover_link::XboxStatus;
 use trouble_host::prelude::*;
 use ull_esp_board_esp32_cam::controller::CameraHandle;
 use ull_esp_platform::ble::{BleConfig, BleConnector, CoexPreference, init_ble, set_coex_preference};
 use ull_xbox_ble::{
-    HID_PROTOCOL_MODE_UUID, HID_REPORT_UUID, HID_SERVICE_UUID, REPORT_REFERENCE_UUID, Rumble,
-    XboxDriveMapper, XboxReport, parse_adv_info,
+    AdvMatcherCache, HID_PROTOCOL_MODE_UUID, HID_REPORT_UUID, HID_SERVICE_UUID,
+    PROTOCOL_MODE_REPORT, REPORT_REFERENCE_UUID, ReportReference, Rumble, XboxDriveMapper,
+    XboxReport,
 };
 
 use crate::server::VIEWERS;
 use crate::{StartError, drive};
 
-/// Dedicated driver ID passed to [`drive::set`] and [`drive::release`], distinct
-/// from HTTP viewer worker indices `0..WORKERS`.
+/// Dedicated driver ID passed to [`drive::set`], [`drive::estop`], and
+/// [`drive::release`], distinct from HTTP viewer worker indices `0..WORKERS`.
 const XBOX_DRIVER_ID: usize = u8::MAX as usize;
 
 const BOOT_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,67 +36,56 @@ const MANUAL_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(15);
+const DISCONNECT_WAIT: Duration = Duration::from_millis(500);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(150);
 const LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(160);
 const SCAN_WINDOW: Duration = Duration::from_millis(25);
 const CONNECT_SCAN_WINDOW: Duration = Duration::from_millis(40);
+const MIN_CONN_INTERVAL: Duration = Duration::from_millis(15);
+const MAX_CONN_INTERVAL_FLOOR: Duration = Duration::from_millis(30);
+const MIN_SUPERVISION_TIMEOUT: Duration = Duration::from_millis(800);
 
 const HCI_SLOTS: usize = 10;
 const MAX_CONNS: usize = 1;
-const MAX_CHANNELS: usize = 4;
-const MAX_ADV_SETS: usize = 1;
-const MAX_BONDS: usize = 4;
-const ADV_PEERS: usize = 8;
+const MAX_CHANNELS: usize = 0;
+const MAX_ADV_SETS: usize = 0;
+const MAX_BONDS: usize = 2;
 
 type BleController = ExternalController<BleConnector<'static>, HCI_SLOTS>;
 type BleResources =
     HostResources<BleController, DefaultPacketPool, MAX_CONNS, MAX_CHANNELS, MAX_ADV_SETS, MAX_BONDS>;
 
-/// Current Xbox BLE connection lifecycle state exposed to the HTTP status route.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-#[repr(u8)]
-pub enum XboxState {
-    Idle = 0,
-    Scanning = 1,
-    Connecting = 2,
-    Connected = 3,
-}
-
-impl XboxState {
-    #[must_use]
-    pub const fn from_u8(raw: u8) -> Self {
-        match raw {
-            1 => Self::Scanning,
-            2 => Self::Connecting,
-            3 => Self::Connected,
-            _ => Self::Idle,
-        }
-    }
-}
-
-static STATE: AtomicU8 = AtomicU8::new(XboxState::Idle as u8);
+static STATE: AtomicU8 = AtomicU8::new(XboxStatus::Idle.as_u8());
+static STATUS_GEN: AtomicU32 = AtomicU32::new(0);
+static STATUS_WATCH: Watch<CriticalSectionRawMutex, u32, VIEWERS> = Watch::new();
 static SCAN_REQ: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Returns the current Xbox BLE controller state.
+/// Returns the current Xbox BLE controller status for WebSocket telemetry.
 #[must_use]
-pub fn state() -> XboxState {
-    XboxState::from_u8(STATE.load(Ordering::Relaxed))
+pub fn status() -> XboxStatus {
+    XboxStatus::from_u8(STATE.load(Ordering::Relaxed))
 }
 
-fn set_state(next: XboxState) {
-    STATE.store(next as u8, Ordering::Relaxed);
+/// Subscribes a WebSocket viewer session to Xbox BLE status changes.
+#[must_use]
+pub fn subscribe_status() -> Option<DynReceiver<'static, u32>> {
+    STATUS_WATCH.dyn_receiver()
 }
 
-/// Triggers a 30-second BLE scan window for an Xbox controller (or disconnects
-/// and starts a fresh scan if already connected), returning the expected state.
-pub fn start_scan() -> XboxState {
-    SCAN_REQ.signal(());
-    match state() {
-        XboxState::Connecting => XboxState::Connecting,
-        XboxState::Idle | XboxState::Scanning | XboxState::Connected => XboxState::Scanning,
+fn set_state(next: XboxStatus) {
+    let prev = STATE.swap(next.as_u8(), Ordering::Relaxed);
+    if prev != next.as_u8() {
+        let generation = STATUS_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        STATUS_WATCH.sender().send(generation);
     }
+}
+
+/// Triggers an on-demand BLE scan (interrupting an active connection, pairing,
+/// or connect attempt if one is in progress).
+pub fn request_scan() {
+    SCAN_REQ.signal(());
 }
 
 /// Initializes the ESP32 BLE HCI controller in Wi-Fi/BT coexistence mode and
@@ -110,97 +102,52 @@ pub fn start(
     Ok(())
 }
 
-#[derive(Copy, Clone)]
-struct PeerEntry {
-    addr: Address,
-    info: ull_xbox_ble::AdvInfo,
-    connectable: bool,
-}
-
-struct AdvTable {
+struct AdvState {
     active: bool,
-    entries: [Option<PeerEntry>; ADV_PEERS],
-    next_evict: usize,
+    cache: AdvMatcherCache<BdAddr, 16>,
 }
 
-impl AdvTable {
+impl AdvState {
     const fn new() -> Self {
         Self {
             active: false,
-            entries: [None; ADV_PEERS],
-            next_evict: 0,
+            cache: AdvMatcherCache::new(),
         }
     }
 
     fn reset(&mut self, active: bool) {
         self.active = active;
-        self.entries = [None; ADV_PEERS];
-        self.next_evict = 0;
-    }
-
-    fn feed(&mut self, addr: Address, data: &[u8], connectable: bool) -> bool {
-        if !self.active {
-            return false;
-        }
-        let parsed = parse_adv_info(data);
-        let idx = if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|slot| slot.is_some_and(|e| e.addr == addr))
-        {
-            pos
-        } else if let Some(pos) = self.entries.iter().position(Option::is_none) {
-            pos
-        } else {
-            let pos = self.next_evict;
-            self.next_evict = (self.next_evict + 1) % ADV_PEERS;
-            self.entries[pos] = None;
-            pos
-        };
-
-        let entry = self.entries[idx].get_or_insert(PeerEntry {
-            addr,
-            info: ull_xbox_ble::AdvInfo::default(),
-            connectable: false,
-        });
-        entry.info = entry.info.merge(parsed);
-        entry.connectable |= connectable;
-
-        if entry.connectable && entry.info.is_xbox() {
-            self.active = false;
-            return true;
-        }
-        false
+        self.cache.clear();
     }
 }
 
 struct AdvMatcher {
-    table: RefCell<AdvTable>,
+    state: RefCell<AdvState>,
     found: Signal<CriticalSectionRawMutex, Address>,
 }
 
 impl AdvMatcher {
     const fn new() -> Self {
         Self {
-            table: RefCell::new(AdvTable::new()),
+            state: RefCell::new(AdvState::new()),
             found: Signal::new(),
         }
     }
 
     fn start_window(&self) {
         self.found.reset();
-        self.table.borrow_mut().reset(true);
+        self.state.borrow_mut().reset(true);
     }
 
     fn stop_window(&self) {
-        self.table.borrow_mut().active = false;
+        self.state.borrow_mut().reset(false);
     }
 }
 
 impl EventHandler for AdvMatcher {
     fn on_adv_reports(&self, reports: LeAdvReportsIter<'_>) {
-        let mut table = self.table.borrow_mut();
-        if !table.active {
+        let mut state = self.state.borrow_mut();
+        if !state.active {
             return;
         }
         for report in reports.flatten() {
@@ -209,9 +156,9 @@ impl EventHandler for AdvMatcher {
                 LeAdvEventKind::ScanRsp => false,
                 LeAdvEventKind::AdvScanInd | LeAdvEventKind::AdvNonconnInd => continue,
             };
-            let addr = Address::new(report.addr_kind, report.addr);
-            if table.feed(addr, report.data, connectable) {
-                self.found.signal(addr);
+            if state.cache.record(report.addr, connectable, report.data) {
+                state.active = false;
+                self.found.signal(Address::new(report.addr_kind, report.addr));
                 break;
             }
         }
@@ -244,7 +191,7 @@ async fn task(connector: BleConnector<'static>, camera: &'static CameraHandle<VI
     if let Err(err) = runner_res {
         log::error!("xbox: BLE host runner stopped: {err:?}");
     }
-    set_state(XboxState::Idle);
+    set_state(XboxStatus::Idle);
     drive::release(XBOX_DRIVER_ID);
 }
 
@@ -257,14 +204,14 @@ async fn central_loop(
 
     loop {
         let Some(window) = next_scan.take() else {
-            set_state(XboxState::Idle);
+            set_state(XboxStatus::Idle);
             SCAN_REQ.wait().await;
             next_scan = Some(MANUAL_SCAN_TIMEOUT);
             continue;
         };
 
         let Some(peer) = scan_for_xbox(stack, matcher, window).await else {
-            set_state(XboxState::Idle);
+            set_state(XboxStatus::Idle);
             log::info!("xbox: scan window ended with no controller found");
             continue;
         };
@@ -284,7 +231,7 @@ async fn scan_for_xbox(
     matcher: &AdvMatcher,
     initial_window: Duration,
 ) -> Option<Address> {
-    set_state(XboxState::Scanning);
+    set_state(XboxStatus::Scanning);
     SCAN_REQ.reset();
     matcher.start_window();
     log::info!("xbox: scanning for {} s", initial_window.as_secs());
@@ -334,14 +281,25 @@ async fn scan_for_xbox(
     found
 }
 
+async fn disconnect_and_wait(conn: &Connection<'_, DefaultPacketPool>) {
+    if !conn.is_connected() {
+        return;
+    }
+    conn.disconnect();
+    let _ = with_timeout(DISCONNECT_WAIT, async {
+        while !matches!(conn.next().await, ConnectionEvent::Disconnected { .. }) {}
+    })
+    .await;
+}
+
 async fn connect_and_drive(
     stack: &Stack<'_, BleController, DefaultPacketPool>,
     peer: Address,
     camera: &'static CameraHandle<VIEWERS>,
 ) -> bool {
     let _release_guard = DriveReleaseGuard;
-    set_state(XboxState::Connecting);
-    trim_bonds(stack);
+    set_state(XboxStatus::Connecting);
+    trim_bonds(stack, peer);
 
     let filter = [peer];
     let connect_config = ConnectConfig {
@@ -355,25 +313,34 @@ async fn connect_and_drive(
             filter_duplicates: FilterDuplicates::Disabled,
         },
         connect_params: RequestedConnParams {
-            min_connection_interval: Duration::from_millis(15),
-            max_connection_interval: Duration::from_millis(30),
+            min_connection_interval: MIN_CONN_INTERVAL,
+            max_connection_interval: MAX_CONN_INTERVAL_FLOOR,
             max_latency: 0,
             min_event_length: Duration::from_millis(0),
             max_event_length: Duration::from_millis(0),
-            supervision_timeout: Duration::from_secs(3),
+            supervision_timeout: Duration::from_millis(1000),
         },
     };
 
     let mut central = stack.central();
-    let conn = match with_timeout(CONNECT_TIMEOUT, central.connect(&connect_config)).await {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => {
+    let conn = match select(
+        with_timeout(CONNECT_TIMEOUT, central.connect(&connect_config)),
+        SCAN_REQ.wait(),
+    )
+    .await
+    {
+        Either::First(Ok(Ok(conn))) => conn,
+        Either::First(Ok(Err(err))) => {
             log::warn!("xbox: connect failed: {err:?}");
             return false;
         }
-        Err(_) => {
+        Either::First(Err(_)) => {
             log::warn!("xbox: connect timed out");
             return false;
+        }
+        Either::Second(()) => {
+            log::info!("xbox: re-scan requested while connecting");
+            return true;
         }
     };
 
@@ -390,26 +357,43 @@ async fn connect_and_drive(
         log::debug!("xbox: request_security returned {err:?}");
     }
 
-    if !wait_encrypted(stack, &conn).await {
-        conn.disconnect();
-        return false;
+    match select(wait_encrypted(stack, &conn), SCAN_REQ.wait()).await {
+        Either::First(true) => {}
+        Either::First(false) => {
+            disconnect_and_wait(&conn).await;
+            return false;
+        }
+        Either::Second(()) => {
+            log::info!("xbox: re-scan requested while pairing");
+            disconnect_and_wait(&conn).await;
+            return true;
+        }
     }
 
-    let client = match GattClient::<BleController, DefaultPacketPool, 4>::new(stack, &conn).await {
-        Ok(client) => client,
-        Err(err) => {
+    let client = match select(
+        GattClient::<BleController, DefaultPacketPool, 4>::new(stack, &conn),
+        SCAN_REQ.wait(),
+    )
+    .await
+    {
+        Either::First(Ok(client)) => client,
+        Either::First(Err(err)) => {
             log::warn!("xbox: GATT client init failed: {err:?}");
-            conn.disconnect();
+            disconnect_and_wait(&conn).await;
             return false;
+        }
+        Either::Second(()) => {
+            log::info!("xbox: re-scan requested during GATT init");
+            disconnect_and_wait(&conn).await;
+            return true;
         }
     };
     log::info!("xbox: GATT ready (ATT MTU {})", conn.att_mtu());
 
-    SCAN_REQ.reset();
     let outcome = select3(
         client.task(),
         drive_conn_events(stack, &conn),
-        run_hid_session(&client, &conn, camera),
+        run_hid_session(&client, camera),
     )
     .await;
 
@@ -424,20 +408,70 @@ async fn connect_and_drive(
         Either3::Third(rescan) => rescan,
     };
 
-    conn.disconnect();
+    disconnect_and_wait(&conn).await;
     rescan
 }
 
-fn trim_bonds(stack: &Stack<'_, BleController, DefaultPacketPool>) {
-    let oldest = stack.with_bond_information(|bonds| {
-        if bonds.len() >= MAX_BONDS - 1 {
-            bonds.first().map(|b| b.identity)
+fn trim_bonds(stack: &Stack<'_, BleController, DefaultPacketPool>, peer: Address) {
+    let peer_id = Identity::from(peer);
+    let evict = stack.with_bond_information(|bonds| {
+        if bonds.iter().any(|b| b.identity.match_identity(&peer_id)) {
+            return None;
+        }
+        if bonds.len() >= MAX_BONDS {
+            bonds
+                .iter()
+                .find(|b| !b.identity.match_identity(&peer_id))
+                .map(|b| b.identity)
         } else {
             None
         }
     });
-    if let Some(identity) = oldest {
+    if let Some(identity) = evict {
         let _ = stack.remove_bond_information(identity);
+    }
+}
+
+async fn handle_conn_params_request(
+    req: ConnectionParamsRequest,
+    stack: &Stack<'_, BleController, DefaultPacketPool>,
+) {
+    let p = req.params().clone();
+    if p.min_connection_interval < MIN_CONN_INTERVAL
+        || p.supervision_timeout < MIN_SUPERVISION_TIMEOUT
+    {
+        let min_ci = p.min_connection_interval.max(MIN_CONN_INTERVAL);
+        let max_ci = p.max_connection_interval.max(MAX_CONN_INTERVAL_FLOOR).max(min_ci);
+        let sup = p.supervision_timeout.max(MIN_SUPERVISION_TIMEOUT);
+        let clamped = RequestedConnParams {
+            min_connection_interval: min_ci,
+            max_connection_interval: max_ci,
+            supervision_timeout: sup,
+            ..p
+        };
+        if clamped.is_valid() {
+            log::debug!(
+                "xbox: clamping conn params ({}..{} ms, timeout {} ms -> {}..{} ms, {} ms)",
+                p.min_connection_interval.as_millis(),
+                p.max_connection_interval.as_millis(),
+                p.supervision_timeout.as_millis(),
+                clamped.min_connection_interval.as_millis(),
+                clamped.max_connection_interval.as_millis(),
+                clamped.supervision_timeout.as_millis(),
+            );
+            let _ = req.accept(Some(&clamped), stack).await;
+        } else {
+            log::debug!(
+                "xbox: rejecting invalid conn params ({}..{} ms, latency {}, timeout {} ms)",
+                p.min_connection_interval.as_millis(),
+                p.max_connection_interval.as_millis(),
+                p.max_latency,
+                p.supervision_timeout.as_millis(),
+            );
+            let _ = req.reject(stack).await;
+        }
+    } else {
+        let _ = req.accept(None, stack).await;
     }
 }
 
@@ -447,9 +481,6 @@ async fn wait_encrypted(
 ) -> bool {
     let wait_fut = async {
         loop {
-            if conn.security_level().is_ok_and(|lvl| lvl.encrypted()) {
-                return true;
-            }
             match conn.next().await {
                 ConnectionEvent::PairingComplete {
                     security_level,
@@ -459,21 +490,16 @@ async fn wait_encrypted(
                         "xbox: pairing complete ({security_level:?}, bonded={})",
                         bond.is_some()
                     );
-                    if security_level.encrypted() {
-                        return true;
-                    }
+                    return security_level.encrypted();
                 }
                 ConnectionEvent::Encrypted {
                     security_level,
                     bond,
                 } => {
-                    log::info!(
-                        "xbox: link encrypted ({security_level:?}, bonded={})",
+                    log::debug!(
+                        "xbox: link encrypted ({security_level:?}, bonded={}), waiting for pairing complete",
                         bond.is_some()
                     );
-                    if security_level.encrypted() {
-                        return true;
-                    }
                 }
                 ConnectionEvent::PairingFailed(err) => {
                     log::warn!("xbox: pairing failed: {err:?}");
@@ -485,7 +511,7 @@ async fn wait_encrypted(
                     let _ = conn.request_security();
                 }
                 ConnectionEvent::RequestConnectionParams(req) => {
-                    let _ = req.accept(None, stack).await;
+                    handle_conn_params_request(req, stack).await;
                 }
                 ConnectionEvent::PassKeyConfirm(_) => {
                     let _ = conn.pass_key_confirm();
@@ -519,7 +545,7 @@ async fn drive_conn_events(
                 return;
             }
             ConnectionEvent::RequestConnectionParams(req) => {
-                let _ = req.accept(None, stack).await;
+                handle_conn_params_request(req, stack).await;
             }
             ConnectionEvent::ConnectionParamsUpdated {
                 conn_interval,
@@ -549,40 +575,165 @@ async fn drive_conn_events(
     }
 }
 
-async fn run_hid_session(
+struct HidHandles {
+    input_handle: Option<u16>,
+    rumble: Option<(u16, bool)>,
+    subscribed: usize,
+}
+
+async fn discover_hid_handles(
     client: &GattClient<'_, BleController, DefaultPacketPool, 4>,
-    conn: &Connection<'_, DefaultPacketPool>,
-    camera: &'static CameraHandle<VIEWERS>,
-) -> bool {
+) -> Option<HidHandles> {
     let hid_uuid = Uuid::new_short(HID_SERVICE_UUID);
     let services = match client.services_by_uuid(&hid_uuid).await {
         Ok(svcs) => svcs,
         Err(err) => {
             log::warn!("xbox: HID service discovery failed: {err:?}");
-            return false;
+            return None;
         }
     };
     let Some(hid_service) = services.first() else {
         log::warn!("xbox: HID service 0x1812 not found");
-        return false;
+        return None;
     };
 
     let chars = match client.characteristics::<16>(hid_service).await {
         Ok(chars) => chars,
         Err(err) => {
             log::warn!("xbox: HID characteristic discovery failed: {err:?}");
-            return false;
+            return None;
         }
     };
 
     let proto_uuid = Uuid::new_short(HID_PROTOCOL_MODE_UUID);
     if let Some(proto) = chars.iter().find(|c| c.uuid == proto_uuid) {
         let _ = if proto.props.any(&[CharacteristicProp::WriteWithoutResponse]) {
-            client.write_characteristic_without_response(proto, &[0x01]).await
+            client
+                .write_characteristic_without_response(proto, &[PROTOCOL_MODE_REPORT])
+                .await
         } else {
-            client.write_characteristic(proto, &[0x01]).await
+            client
+                .write_characteristic(proto, &[PROTOCOL_MODE_REPORT])
+                .await
         };
     }
+
+    let report_uuid = Uuid::new_short(HID_REPORT_UUID);
+    let report_ref_uuid = Uuid::new_short(REPORT_REFERENCE_UUID);
+    let mut notifying: heapless::Vec<(u16, u16, Option<ReportReference>), 8> = heapless::Vec::new();
+    let mut rumble_target: Option<(u16, bool)> = None;
+    let mut fallback_rumble: Option<(u16, bool)> = None;
+
+    for c in &chars {
+        if c.uuid != report_uuid {
+            continue;
+        }
+        let can_notify =
+            c.props.any(&[CharacteristicProp::Notify]) && c.cccd_handle.is_some();
+        let can_write = c
+            .props
+            .any(&[CharacteristicProp::Write, CharacteristicProp::WriteWithoutResponse]);
+        if !can_notify && !can_write {
+            continue;
+        }
+
+        let report_ref = if let Ok(desc) = client
+            .descriptor_by_uuid::<[u8], [u8]>(c, &report_ref_uuid)
+            .await
+        {
+            let mut ref_buf = [0u8; 4];
+            match client.read_descriptor(&desc, &mut ref_buf).await {
+                Ok(n) if n >= 2 => ReportReference::parse(&ref_buf[..2]),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(cccd) = c.cccd_handle
+            && c.props.any(&[CharacteristicProp::Notify])
+        {
+            let _ = notifying.push((c.handle, cccd, report_ref));
+        }
+
+        if can_write {
+            let no_rsp = c.props.any(&[CharacteristicProp::WriteWithoutResponse]);
+            if fallback_rumble.is_none() && !c.props.any(&[CharacteristicProp::Notify]) {
+                fallback_rumble = Some((c.handle, no_rsp));
+            }
+            if let Some(r) = report_ref
+                && r.is_rumble_output()
+            {
+                rumble_target = Some((c.handle, no_rsp));
+            }
+        }
+    }
+
+    let has_gamepad_ref = notifying
+        .iter()
+        .any(|(_, _, r)| r.is_some_and(|r| r.is_gamepad_input()));
+    let has_any_ref = notifying.iter().any(|(_, _, r)| r.is_some());
+
+    let mut subscribed = 0usize;
+    let mut input_handle: Option<u16> = None;
+
+    if has_gamepad_ref {
+        for &(handle, cccd, report_ref) in &notifying {
+            if report_ref.is_some_and(|r| r.is_gamepad_input()) {
+                match client.write_handle(cccd, &1u16.to_le_bytes()).await {
+                    Ok(()) => {
+                        subscribed += 1;
+                        if input_handle.is_none() {
+                            input_handle = Some(handle);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("xbox: CCCD subscribe failed on handle {handle}: {err:?}");
+                    }
+                }
+            }
+        }
+    } else if !has_any_ref {
+        for &(handle, cccd, _) in &notifying {
+            match client.write_handle(cccd, &1u16.to_le_bytes()).await {
+                Ok(()) => subscribed += 1,
+                Err(err) => {
+                    log::warn!("xbox: CCCD subscribe failed on handle {handle}: {err:?}");
+                }
+            }
+        }
+        if subscribed == 1 {
+            input_handle = notifying.first().map(|&(handle, _, _)| handle);
+        }
+    } else {
+        log::warn!("xbox: no gamepad input HID report (0x2908) found");
+        return None;
+    }
+
+    if subscribed == 0 {
+        log::warn!("xbox: no notifying HID report characteristics subscribed");
+        return None;
+    }
+
+    Some(HidHandles {
+        input_handle,
+        rumble: rumble_target.or(fallback_rumble),
+        subscribed,
+    })
+}
+
+async fn run_hid_session(
+    client: &GattClient<'_, BleController, DefaultPacketPool, 4>,
+    camera: &'static CameraHandle<VIEWERS>,
+) -> bool {
+    let handles = match select(discover_hid_handles(client), SCAN_REQ.wait()).await {
+        Either::First(Some(handles)) => handles,
+        Either::First(None) => return false,
+        Either::Second(()) => {
+            log::info!("xbox: re-scan requested during HID discovery");
+            return true;
+        }
+    };
 
     let mut listener = match client.listen_all() {
         Ok(listener) => listener,
@@ -592,53 +743,13 @@ async fn run_hid_session(
         }
     };
 
-    let report_uuid = Uuid::new_short(HID_REPORT_UUID);
-    let report_ref_uuid = Uuid::new_short(REPORT_REFERENCE_UUID);
-    let mut subscribed = 0usize;
-    let mut rumble_target: Option<(u16, bool)> = None;
-    let mut fallback_rumble: Option<(u16, bool)> = None;
+    set_state(XboxStatus::Connected);
+    log::info!(
+        "xbox: subscribed to {} HID report(s), ready to drive",
+        handles.subscribed
+    );
 
-    for c in &chars {
-        if c.uuid != report_uuid {
-            continue;
-        }
-        if c.props.any(&[CharacteristicProp::Notify])
-            && let Some(cccd) = c.cccd_handle
-        {
-            match client.write_handle(cccd, &1u16.to_le_bytes()).await {
-                Ok(()) => subscribed += 1,
-                Err(err) => {
-                    log::warn!("xbox: CCCD subscribe failed on handle {}: {err:?}", c.handle);
-                }
-            }
-        }
-        if c.props.any(&[CharacteristicProp::Write, CharacteristicProp::WriteWithoutResponse]) {
-            let no_rsp = c.props.any(&[CharacteristicProp::WriteWithoutResponse]);
-            if fallback_rumble.is_none() && !c.props.any(&[CharacteristicProp::Notify]) {
-                fallback_rumble = Some((c.handle, no_rsp));
-            }
-            if let Ok(desc) = client.descriptor_by_uuid::<[u8], [u8]>(c, &report_ref_uuid).await {
-                let mut ref_buf = [0u8; 4];
-                if let Ok(n) = client.read_descriptor(&desc, &mut ref_buf).await
-                    && n >= 2
-                    && ref_buf[1] == 0x02
-                    && (ref_buf[0] == Rumble::REPORT_ID || rumble_target.is_none())
-                {
-                    rumble_target = Some((c.handle, no_rsp));
-                }
-            }
-        }
-    }
-
-    if subscribed == 0 {
-        log::warn!("xbox: no notifying HID report characteristics subscribed");
-        return false;
-    }
-
-    set_state(XboxState::Connected);
-    log::info!("xbox: subscribed to {subscribed} HID report(s), ready to drive");
-
-    if let Some((handle, no_rsp)) = rumble_target.or(fallback_rumble) {
+    if let Some((handle, no_rsp)) = handles.rumble {
         let pulse = Rumble::pulse(40, 20, 15).to_bytes();
         let res = if no_rsp {
             client.write_handle_without_response(handle, &pulse).await
@@ -667,7 +778,12 @@ async fn run_hid_session(
 
         match select(select(listener.next(), keepalive), SCAN_REQ.wait()).await {
             Either::First(Either::First(notif)) => {
-                let Some(report) = parse_hid_report(notif.as_ref()) else {
+                if let Some(expected) = handles.input_handle
+                    && notif.handle() != expected
+                {
+                    continue;
+                }
+                let Some(report) = XboxReport::parse_auto(notif.as_ref()) else {
                     continue;
                 };
                 let mapped = mapper.update(&report);
@@ -681,8 +797,8 @@ async fn run_hid_session(
                 }
 
                 if mapped.emergency_stop {
-                    if !estop || last_drive != (0, 0) {
-                        drive::set(XBOX_DRIVER_ID, 0, 0);
+                    if !estop {
+                        drive::estop(XBOX_DRIVER_ID, true);
                         log::warn!("xbox: emergency stop (B)");
                     }
                     estop = true;
@@ -691,7 +807,11 @@ async fn run_hid_session(
                     continue;
                 }
 
-                estop = false;
+                if estop {
+                    drive::estop(XBOX_DRIVER_ID, false);
+                    estop = false;
+                }
+
                 let next_drive = (mapped.throttle, mapped.turn);
                 let now = Instant::now();
                 let moving = next_drive != (0, 0);
@@ -704,7 +824,7 @@ async fn run_hid_session(
                 }
 
                 if moving && now.saturating_duration_since(last_log) >= LOG_INTERVAL {
-                    log::info!(
+                    log::debug!(
                         "xbox: throttle {}, turn {}, speed {}%",
                         next_drive.0,
                         next_drive.1,
@@ -718,7 +838,7 @@ async fn run_hid_session(
                     drive::set(XBOX_DRIVER_ID, last_drive.0, last_drive.1);
                     last_sent = Instant::now();
                     if last_sent.saturating_duration_since(last_log) >= LOG_INTERVAL {
-                        log::info!(
+                        log::debug!(
                             "xbox: throttle {}, turn {} (hold, speed {}%)",
                             last_drive.0,
                             last_drive.1,
@@ -731,19 +851,8 @@ async fn run_hid_session(
             Either::Second(()) => {
                 log::info!("xbox: re-scan requested, disconnecting current controller");
                 drive::release(XBOX_DRIVER_ID);
-                conn.disconnect();
                 return true;
             }
         }
-    }
-}
-
-fn parse_hid_report(bytes: &[u8]) -> Option<XboxReport> {
-    if bytes.len() == XboxReport::REPORT_LEN {
-        XboxReport::parse(bytes).ok()
-    } else if bytes.len() == XboxReport::REPORT_LEN + 1 {
-        XboxReport::parse_with_id(bytes).ok()
-    } else {
-        None
     }
 }

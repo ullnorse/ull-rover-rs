@@ -5,7 +5,6 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::cell::RefCell;
-use core::future::pending;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use embassy_executor::Spawner;
@@ -17,7 +16,7 @@ use rover_link::http::{self, PageHead, Request};
 use rover_link::ws;
 use rover_link::{
     AdaptiveQuality, CLIENT_SILENCE_MS, ClientMessage, FrameInfo, GapWatch, Moment, Recovery,
-    STATUS_INTERVAL_MS, SendWindow, Setting, Settings, Status, WINDOW,
+    STATUS_INTERVAL_MS, SendWindow, Setting, Settings, Status, WINDOW, XboxStatus,
 };
 use ull_esp_board_esp32_cam::controller::{
     CameraHandle, CameraSettings, DEFAULT_FRAME_BYTES, Frame, StreamFrame,
@@ -31,23 +30,36 @@ use ull_esp_platform::net::{
 use ull_esp_platform::wifi::WifiLink;
 use ull_esp_platform::ws::{
     DEFAULT_PIPELINE_BYTES, DEFAULT_STALLED_TIMEOUT, REQUEST_WAIT, RequestError, Seat, SeatPool,
-    StreamSendOutcome, WsConfig, WsIoError, WsMessage, WsSession, drive_session, read_http_request,
+    StreamSendOutcome, WsConfig, WsControl, WsIoError, WsMessage, WsSession, WsWriter,
+    drive_session, read_http_request,
 };
 
 use crate::StartError;
 
 const PORT: u16 = 80;
 pub const VIEWERS: usize = 2;
+#[cfg(not(feature = "xbox-ble"))]
 pub const WORKERS: usize = 6;
+#[cfg(feature = "xbox-ble")]
+pub const WORKERS: usize = 4;
 pub const SOCKETS: usize = WORKERS + 1;
 
-const PRIMARY_TX_BYTES: usize = 24 * 1024;
 #[cfg(not(feature = "xbox-ble"))]
 const PRIMARY_WORKERS: usize = VIEWERS;
+#[cfg(not(feature = "xbox-ble"))]
+const PRIMARY_TX_BYTES: usize = 24 * 1024;
+#[cfg(not(feature = "xbox-ble"))]
+const OVERFLOW_TX_BYTES: usize = 32 * 1024;
+
 #[cfg(feature = "xbox-ble")]
-const PRIMARY_WORKERS: usize = 0;
+const PRIMARY_WORKERS: usize = 1;
+#[cfg(feature = "xbox-ble")]
+const PRIMARY_TX_BYTES: usize = 16 * 1024;
+#[cfg(feature = "xbox-ble")]
+const OVERFLOW_TX_BYTES: usize = 16 * 1024;
+
 const POOL: SocketPoolConfig =
-    SocketPoolConfig::new(PRIMARY_WORKERS, 2048, PRIMARY_TX_BYTES, 32 * 1024);
+    SocketPoolConfig::new(PRIMARY_WORKERS, 2048, PRIMARY_TX_BYTES, OVERFLOW_TX_BYTES);
 const PAGE_WAIT: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_millis(CLIENT_SILENCE_MS as u64);
 const STATUS_INTERVAL: Duration = Duration::from_millis(STATUS_INTERVAL_MS as u64);
@@ -148,7 +160,7 @@ async fn serve(
             Either::First(Some(parsed)) => parsed,
             Either::First(None) => return false,
             Either::Second(()) => {
-                crate::drive::stop_all();
+                crate::drive::stop_wifi();
                 return false;
             }
         };
@@ -165,54 +177,20 @@ async fn serve(
                 Either::First(Ok(())) => true,
                 Either::First(Err(_)) => false,
                 Either::Second(()) => {
-                    crate::drive::stop_all();
+                    crate::drive::stop_wifi();
                     false
                 }
             }
         }
-        Request::XboxPair => {
-            #[cfg(feature = "xbox-ble")]
-            {
-                let next = crate::xbox::start_scan();
-                reply(socket, index, xbox_status_response(next), end)
-                    .await
-                    .is_ok()
-            }
-            #[cfg(not(feature = "xbox-ble"))]
-            {
-                reply(socket, index, http::NOT_FOUND.as_bytes(), end)
-                    .await
-                    .is_ok()
-            }
-        }
-        Request::XboxStatus => {
-            #[cfg(feature = "xbox-ble")]
-            {
-                let current = crate::xbox::state();
-                reply(socket, index, xbox_status_response(current), end)
-                    .await
-                    .is_ok()
-            }
-            #[cfg(not(feature = "xbox-ble"))]
-            {
-                reply(socket, index, http::NOT_FOUND.as_bytes(), end)
-                    .await
-                    .is_ok()
-            }
-        }
         Request::Refuse(resp) => reply(socket, index, resp.as_bytes(), end).await.is_ok(),
-        Request::Upgrade(upgrade) => {
+        Request::Upgrade(key) => {
             let Some(seat) = SEATS.try_take_on_empty(|| camera.reset_adaptation()) else {
                 log::info!("viewer refused, {VIEWERS} are watching");
                 return reply(socket, index, http::SERVICE_UNAVAILABLE.as_bytes(), end)
                     .await
                     .is_ok();
             };
-            let upgraded = {
-                let resp = upgrade;
-                reply(socket, index, resp.as_bytes(), end).await.is_ok()
-            };
-            if !upgraded {
+            if !send_upgrade(socket, index, &key, end).await {
                 return false;
             }
             Box::pin(video(
@@ -228,6 +206,16 @@ async fn serve(
     }
 }
 
+async fn send_upgrade(
+    socket: &mut TcpSocket<'_>,
+    index: usize,
+    key: &[u8; 24],
+    end: Instant,
+) -> bool {
+    let resp = http::upgrade_response(key);
+    reply(socket, index, &resp, end).await.is_ok()
+}
+
 async fn send_page(
     socket: &mut TcpSocket<'_>,
     index: usize,
@@ -236,39 +224,14 @@ async fn send_page(
 ) -> Result<(), TrackedWriteError> {
     let page = PageHead { gzip };
     let sending = TURNS.sending(index);
-    {
-        let (_, tx) = socket.split();
-        let mut writer = TrackedWriter::new(tx, index, &TURNS);
-        {
-            let mut head_buf = [0u8; 256];
-            let head = page.encode(&mut head_buf).unwrap_or(&[]);
-            writer.send_with_probes(&sending, head, end).await?;
-        }
-        writer.send_with_probes(&sending, page.body(), end).await?;
-    }
-    socket.close();
     let (_, tx) = socket.split();
-    TrackedWriter::new(tx, index, &TURNS)
-        .drain(&sending, 0, end)
-        .await
-}
-
-#[cfg(feature = "xbox-ble")]
-const fn xbox_status_response(state: crate::xbox::XboxState) -> &'static [u8] {
-    match state {
-        crate::xbox::XboxState::Idle => {
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"state\":\"idle\"}"
-        }
-        crate::xbox::XboxState::Scanning => {
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"state\":\"scanning\"}"
-        }
-        crate::xbox::XboxState::Connecting => {
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"state\":\"connecting\"}"
-        }
-        crate::xbox::XboxState::Connected => {
-            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"state\":\"connected\"}"
-        }
+    let mut writer = TrackedWriter::new(tx, index, &TURNS);
+    {
+        let mut head_buf = [0u8; 256];
+        let head = page.encode(&mut head_buf).unwrap_or(&[]);
+        writer.send_with_probes(&sending, head, end).await?;
     }
+    writer.send_with_probes(&sending, page.body(), end).await
 }
 
 async fn reply(
@@ -292,6 +255,13 @@ enum WakeEvent {
     Wake,
     Drained(Result<(), WsIoError>),
     Frame(Outbound),
+}
+
+struct FrameGate {
+    queued: usize,
+    wake: Instant,
+    may_send: bool,
+    use_cut_through: bool,
 }
 
 struct SessionState {
@@ -358,6 +328,136 @@ impl SessionState {
     }
 }
 
+fn current_xbox_status() -> XboxStatus {
+    #[cfg(feature = "xbox-ble")]
+    {
+        crate::xbox::status()
+    }
+    #[cfg(not(feature = "xbox-ble"))]
+    {
+        XboxStatus::Unsupported
+    }
+}
+
+#[cfg(feature = "xbox-ble")]
+type XboxWatchRx = Option<embassy_sync::watch::DynReceiver<'static, u32>>;
+#[cfg(not(feature = "xbox-ble"))]
+type XboxWatchRx = ();
+
+async fn wait_wake(control: &WsControl, xbox_rx: &mut XboxWatchRx) {
+    #[cfg(feature = "xbox-ble")]
+    if let Some(rx) = xbox_rx.as_mut() {
+        let _ = select(control.wait_wake(), rx.changed()).await;
+        return;
+    }
+    #[cfg(not(feature = "xbox-ble"))]
+    let _ = xbox_rx;
+    control.wait_wake().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn maintain_tx(
+    writer: &mut WsWriter<'_, WORKERS>,
+    state: &RefCell<SessionState>,
+    index: usize,
+    seat: &Seat<'_, VIEWERS, impl FnOnce()>,
+    link: WifiLink,
+    camera: &'static CameraHandle<VIEWERS>,
+    last_seen: Option<u32>,
+    congested: bool,
+    prev_heard: &mut Instant,
+    last_xbox: &mut Option<XboxStatus>,
+) -> Result<Option<FrameGate>, WsIoError> {
+    writer.reset_wake();
+    if writer.is_closing() {
+        crate::drive::release(index);
+    }
+    if writer.flush_control().await? {
+        return Ok(None);
+    }
+    loop {
+        let pong = state.borrow_mut().pongs.pop_front();
+        let Some((token, device_us)) = pong else {
+            break;
+        };
+        writer.send_packet(&ws::pong(token, device_us)).await?;
+    }
+
+    let now = Instant::now();
+    let xbox_now = current_xbox_status();
+    let status_due = now >= state.borrow().status_at || *last_xbox != Some(xbox_now);
+    if status_due {
+        state.borrow_mut().status_at = now + STATUS_INTERVAL;
+        *last_xbox = Some(xbox_now);
+        let pkt = ws::status(Status {
+            capture_fps_x10: camera.fps_x10(),
+            rssi: link.rssi_dbm(),
+            settings: link_settings(camera.settings()),
+            xbox: xbox_now,
+        });
+        writer.send_packet(&pkt).await?;
+    }
+
+    let _ = writer.probe().await?;
+    let now = Instant::now();
+    let heard = writer.last_heard();
+    if heard > *prev_heard {
+        *prev_heard = heard;
+        state.borrow_mut().cut = false;
+    }
+    let (queued, stuck_ms) = (writer.writer().queued(), writer.writer().stuck_ms());
+    let mut wake = {
+        let mut s = state.borrow_mut();
+        s.observe(now, queued, stuck_ms, heard, seat, camera);
+        s.status_at
+    };
+
+    if queued > 0 {
+        if let Some(at) = writer.writer().next_probe_at() {
+            wake = wake.min(at);
+        }
+    } else {
+        let mut s = state.borrow_mut();
+        if s.window.in_flight() > 0 {
+            let since = *s.unacknowledged.get_or_insert(now);
+            let stall_at = since + Duration::from_millis(ACK_STALL_MS);
+            if now >= stall_at {
+                seat.set_stalled(true);
+            } else {
+                wake = wake.min(stall_at);
+            }
+            if s.cut {
+                let release_at = since.max(s.released) + ACK_WAIT;
+                if now >= release_at {
+                    s.released = now;
+                    s.window.release();
+                } else {
+                    wake = wake.min(release_at);
+                }
+            }
+        }
+    }
+
+    let next_seq = last_seen.map_or(0, |seq| seq.wrapping_add(1));
+    let (may_send, is_cut) = {
+        let s = state.borrow();
+        (s.window.can_send(next_seq), s.cut)
+    };
+    let use_cut_through = SEATS.active_count() == 1
+        && !SEATS.any_stalled()
+        && !congested
+        && queued <= DEFAULT_PIPELINE_BYTES
+        && stuck_ms == 0
+        && !is_cut;
+
+    Ok(Some(FrameGate {
+        queued,
+        wake,
+        may_send,
+        use_cut_through,
+    }))
+}
+
 async fn video(
     socket: &mut TcpSocket<'_>,
     index: usize,
@@ -419,6 +519,10 @@ async fn video(
                         Some(ClientMessage::Drive { throttle, turn }) => {
                             crate::drive::set(index, throttle, turn);
                         }
+                        Some(ClientMessage::XboxPair) => {
+                            #[cfg(feature = "xbox-ble")]
+                            crate::xbox::request_scan();
+                        }
                         None => {}
                     }
                     Ok(())
@@ -427,135 +531,128 @@ async fn video(
             .await
     };
 
+    #[cfg(feature = "xbox-ble")]
+    let mut xbox_rx: XboxWatchRx = crate::xbox::subscribe_status();
+    #[cfg(not(feature = "xbox-ble"))]
+    let mut xbox_rx: XboxWatchRx = ();
+
     let tx_loop = async {
         let (mut last_seen, mut last_delivered): (Option<u32>, Option<u32>) = (None, None);
         let mut ready: Option<Instant> = None;
         let mut prev_heard = writer.last_heard();
         let (mut congested, mut consecutive_aborts) = (false, 0u32);
+        let mut last_xbox: Option<XboxStatus> = None;
 
         loop {
-            writer.reset_wake();
-            if writer.is_closing() {
-                crate::drive::release(index);
-            }
-            if writer.flush_control().await? {
+            let Some(gate) = maintain_tx(
+                &mut writer,
+                &state,
+                index,
+                seat,
+                link,
+                camera,
+                last_seen,
+                congested,
+                &mut prev_heard,
+                &mut last_xbox,
+            )
+            .await?
+            else {
                 return Ok(());
-            }
-            loop {
-                let pong = state.borrow_mut().pongs.pop_front();
-                let Some((token, device_us)) = pong else {
-                    break;
-                };
-                writer.send_packet(&ws::pong(token, device_us)).await?;
-            }
-
-            let now = Instant::now();
-            let status_due = now >= state.borrow().status_at;
-            if status_due {
-                state.borrow_mut().status_at = now + STATUS_INTERVAL;
-                let pkt = ws::status(Status {
-                    capture_fps_x10: camera.fps_x10(),
-                    rssi: link.rssi_dbm(),
-                    settings: link_settings(camera.settings()),
-                });
-                writer.send_packet(&pkt).await?;
-            }
-
-            let _ = writer.probe().await?;
-            let now = Instant::now();
-            let heard = writer.last_heard();
-            if heard > prev_heard {
-                prev_heard = heard;
-                state.borrow_mut().cut = false;
-            }
-            let (queued, stuck_ms) = (writer.writer().queued(), writer.writer().stuck_ms());
-            let mut wake = {
-                let mut s = state.borrow_mut();
-                s.observe(now, queued, stuck_ms, heard, seat, camera);
-                s.status_at
             };
 
-            if queued > 0 {
-                if let Some(at) = writer.writer().next_probe_at() {
-                    wake = wake.min(at);
-                }
-            } else {
-                let mut s = state.borrow_mut();
-                if s.window.in_flight() > 0 {
-                    let since = *s.unacknowledged.get_or_insert(now);
-                    let stall_at = since + Duration::from_millis(ACK_STALL_MS);
-                    if now >= stall_at {
-                        seat.set_stalled(true);
-                    } else {
-                        wake = wake.min(stall_at);
-                    }
-                    if s.cut {
-                        let release_at = since.max(s.released) + ACK_WAIT;
-                        if now >= release_at {
-                            s.released = now;
-                            s.window.release();
-                        } else {
-                            wake = wake.min(release_at);
-                        }
-                    }
-                }
-            }
-
-            let next_seq = last_seen.map_or(0, |seq| seq.wrapping_add(1));
-            let (may_send, is_cut) = {
-                let s = state.borrow();
-                (s.window.can_send(next_seq), s.cut)
-            };
-            let since = *ready.get_or_insert(now);
-            if !may_send {
+            if !gate.may_send {
                 ready = None;
-            }
-            let use_cut_through = SEATS.active_count() == 1
-                && !SEATS.any_stalled()
-                && !congested
-                && queued <= DEFAULT_PIPELINE_BYTES
-                && stuck_ms == 0
-                && !is_cut;
-
-            let next_frame = async {
-                if !may_send {
-                    pending::<()>().await;
-                }
-                TURNS.wait(index, since).await;
-                if use_cut_through {
-                    Outbound::Stream(camera.stream_frame(seat.index(), last_seen).await)
-                } else {
-                    Outbound::Completed(camera.frame(seat.index(), last_seen).await)
-                }
-            };
-
-            let event = if queued == 0 {
-                match select3(control.wait_wake(), Timer::at(wake), next_frame).await {
-                    Either3::First(()) | Either3::Second(()) => WakeEvent::Wake,
-                    Either3::Third(out) => WakeEvent::Frame(out),
-                }
-            } else {
-                match select4(
-                    control.wait_wake(),
-                    Timer::at(wake),
+                if gate.queued == 0 {
+                    let _ = select(wait_wake(control, &mut xbox_rx), Timer::at(gate.wake)).await;
+                } else if let Either3::Third(res) = select3(
+                    wait_wake(control, &mut xbox_rx),
+                    Timer::at(gate.wake),
                     writer.wait_drained(0),
-                    next_frame,
                 )
                 .await
                 {
-                    Either4::First(()) | Either4::Second(()) => WakeEvent::Wake,
-                    Either4::Third(res) => WakeEvent::Drained(res),
-                    Either4::Fourth(out) => WakeEvent::Frame(out),
+                    res?;
+                }
+                continue;
+            }
+
+            let outbound = {
+                let since = *ready.get_or_insert_with(Instant::now);
+                let cut_through = gate.use_cut_through;
+                let frame_seen = last_seen;
+                let mut frame_fut = core::pin::pin!(async {
+                    TURNS.wait(index, since).await;
+                    if cut_through {
+                        Outbound::Stream(camera.stream_frame(seat.index(), frame_seen).await)
+                    } else {
+                        Outbound::Completed(camera.frame(seat.index(), frame_seen).await)
+                    }
+                });
+
+                let mut cur_gate = gate;
+                loop {
+                    let event = if cur_gate.queued == 0 {
+                        match select3(
+                            wait_wake(control, &mut xbox_rx),
+                            Timer::at(cur_gate.wake),
+                            frame_fut.as_mut(),
+                        )
+                        .await
+                        {
+                            Either3::First(()) | Either3::Second(()) => WakeEvent::Wake,
+                            Either3::Third(out) => WakeEvent::Frame(out),
+                        }
+                    } else {
+                        match select4(
+                            wait_wake(control, &mut xbox_rx),
+                            Timer::at(cur_gate.wake),
+                            writer.wait_drained(0),
+                            frame_fut.as_mut(),
+                        )
+                        .await
+                        {
+                            Either4::First(()) | Either4::Second(()) => WakeEvent::Wake,
+                            Either4::Third(res) => WakeEvent::Drained(res),
+                            Either4::Fourth(out) => WakeEvent::Frame(out),
+                        }
+                    };
+
+                    match event {
+                        WakeEvent::Frame(out) => break Some(out),
+                        WakeEvent::Drained(res) => res?,
+                        WakeEvent::Wake => {}
+                    }
+
+                    let Some(next_gate) = maintain_tx(
+                        &mut writer,
+                        &state,
+                        index,
+                        seat,
+                        link,
+                        camera,
+                        last_seen,
+                        congested,
+                        &mut prev_heard,
+                        &mut last_xbox,
+                    )
+                    .await?
+                    else {
+                        return Ok(());
+                    };
+                    if !next_gate.may_send {
+                        ready = None;
+                        break None;
+                    }
+                    if next_gate.use_cut_through != cut_through {
+                        break None;
+                    }
+                    cur_gate = next_gate;
                 }
             };
 
-            let outbound = match event {
-                WakeEvent::Wake => continue,
-                WakeEvent::Drained(res) => {
-                    res?;
-                    continue;
-                }
-                WakeEvent::Frame(out) => out,
+            let Some(outbound) = outbound else {
+                continue;
             };
 
             let (seq, captured_us) = match &outbound {
@@ -647,7 +744,7 @@ async fn video(
     let result = drive_session(session_link, rx_loop, tx_loop).await;
     crate::drive::release(index);
     if matches!(result, Err(WsIoError::ClientGone)) {
-        crate::drive::stop_all();
+        crate::drive::stop_wifi();
     }
     let gap = state
         .into_inner()
