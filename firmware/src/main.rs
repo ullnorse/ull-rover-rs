@@ -26,6 +26,8 @@ use crate::server::Counters;
 mod drive;
 mod motors;
 mod server;
+#[cfg(feature = "xbox-ble")]
+mod xbox;
 
 ull_esp_platform::firmware_app_desc!();
 
@@ -79,6 +81,12 @@ enum StartError {
     Buffers,
     #[error("cannot spawn the {0} task")]
     Task(&'static str),
+    #[cfg(feature = "xbox-ble")]
+    #[error("BLE init: {0}")]
+    Ble(#[from] ull_esp_platform::ble::BleInitError),
+    #[cfg(all(feature = "home-wifi", feature = "xbox-ble"))]
+    #[error("no Wi-Fi credentials saved or built in (provision with home-wifi first)")]
+    NoWifiCredentials,
 }
 
 #[esp_rtos::main]
@@ -89,12 +97,15 @@ async fn main(spawner: Spawner) {
 async fn run(spawner: Spawner) -> Result<(), StartError> {
     restart::set_emergency_shutdown(mcpwm::force_mcpwm0_outputs_low);
     let peripherals = esp_hal::init(Board::default_config());
+    #[cfg(not(feature = "xbox-ble"))]
     runtime::init_default_heap();
+    #[cfg(feature = "xbox-ble")]
+    ull_esp_platform::init_default_heap_sized!(8 * 1024);
     runtime::start(peripherals.TIMG0);
     let mcpwm = peripherals.MCPWM0;
     let parts = ull_esp_board_esp32_cam::board_parts!(peripherals);
 
-    let (watchdog, wifi, flash) = runtime::start_second_core_with_setup::<APP_STACK_BYTES, _, _>(
+    let (watchdog, wifi, flash, bt) = runtime::start_second_core_with_setup::<APP_STACK_BYTES, _, _>(
         peripherals.CPU_CTRL,
         move || {
             let board = Board::from_parts_with_psram(parts, PsramVaddrMode::Evenodd);
@@ -104,7 +115,7 @@ async fn run(spawner: Spawner) -> Result<(), StartError> {
                 camera: board.camera,
                 flash_led: board.flash_led,
             };
-            ((board.watchdog, board.wifi, board.flash), app_parts)
+            ((board.watchdog, board.wifi, board.flash, board.bt), app_parts)
         },
         |app_spawner, app_parts| match run_app_core(app_spawner, app_parts) {
             Ok(token) => app_spawner.spawn(token),
@@ -123,6 +134,10 @@ async fn run(spawner: Spawner) -> Result<(), StartError> {
     watchdog.start(spawner, PULSES)?;
     let link = start_wifi(spawner, wifi, flash).await?;
     server::start(spawner, link, &CAMERA)?;
+    #[cfg(feature = "xbox-ble")]
+    xbox::start(spawner, bt, &CAMERA)?;
+    #[cfg(not(feature = "xbox-ble"))]
+    let _ = bt;
     announce(link.stack()).await
 }
 
@@ -190,12 +205,17 @@ async fn start_wifi(spawner: Spawner, wifi: Wifi, _: Flash) -> Result<WifiLink, 
         assert!(!NAME.is_empty() && NAME.len() <= 32);
         assert!(PASSWORD.len() >= 8 && PASSWORD.len() <= 63);
     };
-    const NETWORK: wifi::AccessPointNetwork = wifi::AccessPointNetwork::new(
-        embassy_net::Ipv4Address::new(192, 168, 4, 1),
-        wifi::Gateway::None,
-        CHANNEL,
-    )
-    .with_max_tx_power_qdbm(TX_POWER_QDBM);
+    const NETWORK: wifi::AccessPointNetwork = {
+        let net = wifi::AccessPointNetwork::new(
+            embassy_net::Ipv4Address::new(192, 168, 4, 1),
+            wifi::Gateway::None,
+            CHANNEL,
+        )
+        .with_max_tx_power_qdbm(TX_POWER_QDBM);
+        #[cfg(feature = "xbox-ble")]
+        let net = net.with_memory_profile(ull_esp_board_esp32_cam::WifiMemoryProfile::CoexLowRam);
+        net
+    };
 
     let link = wifi.into_access_point_link(
         spawner,
@@ -221,10 +241,14 @@ async fn start_wifi(spawner: Spawner, wifi: Wifi, flash: Flash) -> Result<WifiLi
     use ull_esp_platform::settings::Source;
     use ull_esp_platform::wifi::StationNetworkConfig;
 
-    let flash = flash.into_storage().map_err(BoardError::from)?;
+    #[cfg_attr(not(feature = "xbox-ble"), allow(unused_mut))]
+    let mut flash = flash.into_storage().map_err(BoardError::from)?;
     let net_config = StationNetworkConfig::dhcpv4().with_max_tx_power_qdbm(TX_POWER_QDBM);
-    // Spawns the 5-minute setup fallback watcher automatically, or opens the
-    // `ull-setup-xxxx` captive portal when no credentials are configured.
+    #[cfg(feature = "xbox-ble")]
+    let net_config =
+        net_config.with_memory_profile(ull_esp_board_esp32_cam::WifiMemoryProfile::CoexLowRam);
+
+    #[cfg(not(feature = "xbox-ble"))]
     let (link, settings, source, _) = wifi
         .into_station_or_setup(
             spawner,
@@ -235,6 +259,21 @@ async fn start_wifi(spawner: Spawner, wifi: Wifi, flash: Flash) -> Result<WifiLi
             &RESOURCES,
         )
         .await?;
+
+    #[cfg(feature = "xbox-ble")]
+    let (link, settings, source) = {
+        use ull_esp_platform::config::WifiConfig;
+        use ull_esp_platform::settings;
+        let (settings, source) =
+            settings::load(&mut flash, ull_esp_platform::built_in_settings!());
+        if !settings.has_wifi() {
+            return Err(StartError::NoWifiCredentials);
+        }
+        let config = WifiConfig::new(settings.wifi_ssid.as_str(), settings.wifi_password.as_str());
+        let link = wifi.into_station_link_with(spawner, &config, net_config, &RESOURCES)?;
+        (link, settings, source)
+    };
+
     let origin = match source {
         Source::Saved => "saved on the board",
         Source::BuiltIn => "from the build",

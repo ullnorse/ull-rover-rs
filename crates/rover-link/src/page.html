@@ -234,6 +234,15 @@ fieldset:disabled { opacity: .45; }
   color: var(--body);
   opacity: 1;
 }
+.gp-badge[data-state=ble] {
+  background: #1f8a4c;
+  border-color: #1f8a4c;
+  color: #fff;
+  opacity: 1;
+}
+.gp-badge[data-state=scanning] {
+  opacity: 1;
+}
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
 .seg button { height: 28px; padding: 0 11px; border-right-width: 0; font-size: 13px; }
 .seg button:first-child { border-radius: 7px 0 0 7px; }
@@ -762,10 +771,12 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     stopDrive();
     stopGpLoop();
+    stopXboxPoll();
     if (socket) lose();
   } else {
     reconnect();
     scanGamepads();
+    if (xboxSupported !== false) pollXboxStatus();
   }
 });
 
@@ -846,6 +857,7 @@ let curThrottle = 0, curTurn = 0, sentThrottle = 0, sentTurn = 0;
 let driveTimer = 0, driveTimerMode = 0, lastDriveSentAt = 0;
 let stickPointerId = null, stickX = 0, stickY = 0, stickRawX = 0, stickRawY = 0;
 let gpActiveIndex = null, gpPrevButtons = [], gpRaf = 0, gpHintTimer = 0, gpEStop = false;
+let xboxSupported = null, xboxState = 'idle', xboxPollTimer = 0;
 const gpDrive = { x: 0, y: 0, nonZero: false };
 const stickEl = $('stick'), puckEl = $('stick-puck');
 const padDirs = [
@@ -1198,6 +1210,47 @@ function shapeTrigger(raw, dead = 0.05) {
   return Math.min(1, (raw - dead) / (1 - dead));
 }
 
+function activeWebGamepad() {
+  if (gpActiveIndex === null) return null;
+  return safeGetGamepads().find(p => p && p.connected && p.index === gpActiveIndex) || null;
+}
+
+function stopXboxPoll() {
+  if (xboxPollTimer) {
+    clearTimeout(xboxPollTimer);
+    xboxPollTimer = 0;
+  }
+}
+
+function scheduleXboxPoll(ms) {
+  stopXboxPoll();
+  if (document.hidden || xboxSupported === false) return;
+  xboxPollTimer = setTimeout(pollXboxStatus, ms);
+}
+
+async function pollXboxStatus() {
+  xboxPollTimer = 0;
+  if (document.hidden || xboxSupported === false) return;
+  try {
+    const res = await fetch('/xbox/status', { cache: 'no-store' });
+    if (res.status === 404 || res.status === 501) {
+      xboxSupported = false;
+      updateGpBadge(activeWebGamepad());
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      xboxSupported = true;
+      xboxState = data.state || 'idle';
+      updateGpBadge(activeWebGamepad());
+      if (xboxState === 'scanning' || xboxState === 'connecting') scheduleXboxPoll(1500);
+      else if (xboxState === 'connected') scheduleXboxPoll(2000);
+    }
+  } catch {
+    if (xboxSupported) scheduleXboxPoll(2000);
+  }
+}
+
 function updateGpBadge(gp, hint = '') {
   const badge = $('gp-badge'), label = $('gp-label');
   if (gp) {
@@ -1205,6 +1258,24 @@ function updateGpBadge(gp, hint = '') {
     badge.dataset.state = 'on';
     label.textContent = /xbox|xinput|045e/i.test(gp.id || '') ? 'Xbox' : 'Controller';
     badge.title = gp.id || 'Controller connected';
+  } else if (xboxSupported && !hint) {
+    if (xboxState === 'connected') {
+      badge.dataset.state = 'ble';
+      label.textContent = 'Xbox \u00b7 BLE';
+      badge.title = 'Xbox controller connected over BLE (tap to re-pair)';
+    } else if (xboxState === 'scanning') {
+      badge.dataset.state = 'scanning';
+      label.textContent = 'Scanning...';
+      badge.title = 'Press Pair on Xbox controller';
+    } else if (xboxState === 'connecting') {
+      badge.dataset.state = 'scanning';
+      label.textContent = 'Connecting...';
+      badge.title = 'Pairing Xbox controller';
+    } else {
+      delete badge.dataset.state;
+      label.textContent = 'Pair Xbox';
+      badge.title = 'Tap to pair Xbox controller over BLE';
+    }
   } else {
     delete badge.dataset.state;
     label.textContent = hint;
@@ -1297,8 +1368,23 @@ function pollGamepad() {
   gpRaf = requestAnimationFrame(pollGamepad);
 }
 
-$('gp-badge').addEventListener('click', () => {
+$('gp-badge').addEventListener('click', async () => {
   if (scanGamepads()) return;
+  if (xboxSupported !== false) {
+    try {
+      const res = await fetch('/xbox/pair', { method: 'POST', cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        xboxSupported = true;
+        xboxState = data.state || 'scanning';
+        clearTimeout(gpHintTimer);
+        updateGpBadge(null);
+        scheduleXboxPoll(1500);
+        return;
+      }
+      if (res.status === 404 || res.status === 501) xboxSupported = false;
+    } catch {}
+  }
   const msg = !window.isSecureContext
     ? 'HTTPS needed'
     : (!navigator.getGamepads ? 'Unsupported' : 'Press a button');
@@ -1333,10 +1419,11 @@ addEventListener('gamepaddisconnected', e => {
 
 addEventListener('focus', () => scanGamepads());
 addEventListener('blur', () => stopDrive());
-addEventListener('pagehide', () => { stopDrive(); stopGpLoop(); });
+addEventListener('pagehide', () => { stopDrive(); stopGpLoop(); stopXboxPoll(); });
 
 updateGpBadge(null);
 scanGamepads();
+pollXboxStatus();
 sizeStrip();
 connect();
 </script>

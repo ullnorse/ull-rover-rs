@@ -9,8 +9,16 @@ publish.workspace = true
 default-run = "ull-rover"
 
 [features]
+default = []
 # Join a home network instead of opening the rover's own.
 home-wifi = []
+# Direct Xbox Series X|S BLE HOGP controller support (Wi-Fi + BLE coex).
+xbox-ble = [
+    "ull-esp-board-esp32-cam/coex",
+    "dep:bt-hci",
+    "dep:trouble-host",
+    "dep:ull-xbox-ble",
+]
 
 [[bin]]
 name = "ull-rover"
@@ -28,6 +36,7 @@ bench = false
 workspace = true
 
 [dependencies]
+bt-hci = { version = "0.9.0", optional = true }
 embassy-executor = "0.10.0"
 embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", default-features = false }
@@ -40,7 +49,22 @@ log = "0.4"
 rover-drive = { path = "../crates/rover-drive" }
 rover-link = { path = "../crates/rover-link" }
 thiserror = { version = "2.0.12", default-features = false }
+trouble-host = { version = "0.7.0", default-features = false, features = [
+    "central",
+    "scan",
+    "gatt",
+    "security",
+    "default-packet-pool",
+    "default-packet-pool-size-8",
+    "default-packet-pool-mtu-128",
+    "gatt-client-notification-max-subscribers-1",
+    "gatt-client-notification-queue-size-2",
+    "l2cap-rx-queue-size-4",
+    "l2cap-tx-queue-size-4",
+    "log",
+], optional = true }
 # Sibling checkouts, so a driver change needs no push or release.
 ull-esp-board-esp32-cam = { path = "../../ull-esp-rs/boards/esp32-cam" }
 ull-esp-platform = { path = "../../ull-esp-rs/crates/ull-esp-platform", features = ["esp32"] }
 ull-l298n = { path = "../../ull-drivers-rs/ull-l298n" }
+ull-xbox-ble = { path = "../../ull-drivers-rs/ull-xbox-ble", optional = true }

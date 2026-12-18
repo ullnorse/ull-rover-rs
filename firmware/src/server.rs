@@ -42,7 +42,12 @@ pub const WORKERS: usize = 6;
 pub const SOCKETS: usize = WORKERS + 1;
 
 const PRIMARY_TX_BYTES: usize = 24 * 1024;
-const POOL: SocketPoolConfig = SocketPoolConfig::new(VIEWERS, 2048, PRIMARY_TX_BYTES, 32 * 1024);
+#[cfg(not(feature = "xbox-ble"))]
+const PRIMARY_WORKERS: usize = VIEWERS;
+#[cfg(feature = "xbox-ble")]
+const PRIMARY_WORKERS: usize = 0;
+const POOL: SocketPoolConfig =
+    SocketPoolConfig::new(PRIMARY_WORKERS, 2048, PRIMARY_TX_BYTES, 32 * 1024);
 const PAGE_WAIT: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_millis(CLIENT_SILENCE_MS as u64);
 const STATUS_INTERVAL: Duration = Duration::from_millis(STATUS_INTERVAL_MS as u64);
@@ -165,6 +170,36 @@ async fn serve(
                 }
             }
         }
+        Request::XboxPair => {
+            #[cfg(feature = "xbox-ble")]
+            {
+                let next = crate::xbox::start_scan();
+                reply(socket, index, xbox_status_response(next), end)
+                    .await
+                    .is_ok()
+            }
+            #[cfg(not(feature = "xbox-ble"))]
+            {
+                reply(socket, index, http::NOT_FOUND.as_bytes(), end)
+                    .await
+                    .is_ok()
+            }
+        }
+        Request::XboxStatus => {
+            #[cfg(feature = "xbox-ble")]
+            {
+                let current = crate::xbox::state();
+                reply(socket, index, xbox_status_response(current), end)
+                    .await
+                    .is_ok()
+            }
+            #[cfg(not(feature = "xbox-ble"))]
+            {
+                reply(socket, index, http::NOT_FOUND.as_bytes(), end)
+                    .await
+                    .is_ok()
+            }
+        }
         Request::Refuse(resp) => reply(socket, index, resp.as_bytes(), end).await.is_ok(),
         Request::Upgrade(upgrade) => {
             let Some(seat) = SEATS.try_take_on_empty(|| camera.reset_adaptation()) else {
@@ -216,6 +251,24 @@ async fn send_page(
     TrackedWriter::new(tx, index, &TURNS)
         .drain(&sending, 0, end)
         .await
+}
+
+#[cfg(feature = "xbox-ble")]
+const fn xbox_status_response(state: crate::xbox::XboxState) -> &'static [u8] {
+    match state {
+        crate::xbox::XboxState::Idle => {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"state\":\"idle\"}"
+        }
+        crate::xbox::XboxState::Scanning => {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"state\":\"scanning\"}"
+        }
+        crate::xbox::XboxState::Connecting => {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 22\r\nConnection: close\r\n\r\n{\"state\":\"connecting\"}"
+        }
+        crate::xbox::XboxState::Connected => {
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"state\":\"connected\"}"
+        }
+    }
 }
 
 async fn reply(

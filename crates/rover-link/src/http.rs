@@ -29,6 +29,10 @@ pub enum Request {
     Page { gzip: bool },
     /// Write this `101 Switching Protocols` response, then speak WebSocket.
     Upgrade(Upgrade),
+    /// Trigger an on-demand Xbox BLE scan (`POST /xbox/pair`).
+    XboxPair,
+    /// Query the rover's Xbox BLE connection state (`GET /xbox/status`).
+    XboxStatus,
     /// Write this refusal (`400`, `403`, `404`, or `503`), then close.
     Refuse(&'static str),
 }
@@ -45,6 +49,8 @@ pub fn route(head: &RequestHead<'_>) -> Request {
             Ok(upgrade) => Request::Upgrade(upgrade),
             Err(err) => Request::Refuse(err.response()),
         },
+        ("POST", "/xbox/pair") => Request::XboxPair,
+        ("GET", "/xbox/status") => Request::XboxStatus,
         _ => Request::Refuse(NOT_FOUND),
     }
 }
@@ -150,6 +156,9 @@ mod tests {
             Some(Request::Refuse(NOT_FOUND))
         );
         assert_eq!(get("POST / HTTP/1.1"), Some(Request::Refuse(NOT_FOUND)));
+        assert_eq!(get("POST /xbox/pair HTTP/1.1"), Some(Request::XboxPair));
+        assert_eq!(get("GET /xbox/status HTTP/1.1"), Some(Request::XboxStatus));
+        assert_eq!(get("GET /xbox/pair HTTP/1.1"), Some(Request::Refuse(NOT_FOUND)));
         assert_eq!(get("\x16\x03\x01"), Some(Request::Refuse(BAD_REQUEST)));
 
         let plain = PageHead { gzip: false }.to_string();

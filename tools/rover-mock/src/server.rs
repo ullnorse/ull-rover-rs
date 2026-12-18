@@ -69,6 +69,7 @@ pub fn serve(mut stream: TcpStream, camera: &Camera, link: LinkConfig) -> io::Re
             write!(stream, "{head}")?;
             stream.write_all(head.body())
         }
+        Request::XboxPair | Request::XboxStatus => stream.write_all(http::NOT_FOUND.as_bytes()),
         Request::Refuse(response) => stream.write_all(response.as_bytes()),
         Request::Upgrade(response) => {
             stream.write_all(response.as_bytes())?;
