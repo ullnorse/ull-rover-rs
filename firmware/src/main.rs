@@ -100,7 +100,7 @@ async fn run(spawner: Spawner) -> Result<(), StartError> {
     #[cfg(not(feature = "xbox-ble"))]
     runtime::init_default_heap();
     #[cfg(feature = "xbox-ble")]
-    ull_esp_platform::init_default_heap_sized!(8 * 1024);
+    ull_esp_platform::init_default_heap_sized!(16 * 1024);
     runtime::start(peripherals.TIMG0);
     let mcpwm = peripherals.MCPWM0;
     let parts = ull_esp_board_esp32_cam::board_parts!(peripherals);

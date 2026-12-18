@@ -696,14 +696,18 @@ async fn discover_hid_handles(
     } else if !has_any_ref {
         for &(handle, cccd, _) in &notifying {
             match client.write_handle(cccd, &1u16.to_le_bytes()).await {
-                Ok(()) => subscribed += 1,
+                Ok(()) => {
+                    subscribed += 1;
+                    if subscribed == 1 {
+                        input_handle = Some(handle);
+                    } else {
+                        input_handle = None;
+                    }
+                }
                 Err(err) => {
                     log::warn!("xbox: CCCD subscribe failed on handle {handle}: {err:?}");
                 }
             }
-        }
-        if subscribed == 1 {
-            input_handle = notifying.first().map(|&(handle, _, _)| handle);
         }
     } else {
         log::warn!("xbox: no gamepad input HID report (0x2908) found");

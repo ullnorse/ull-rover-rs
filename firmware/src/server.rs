@@ -52,9 +52,13 @@ const PRIMARY_TX_BYTES: usize = 24 * 1024;
 const OVERFLOW_TX_BYTES: usize = 32 * 1024;
 
 #[cfg(feature = "xbox-ble")]
-const PRIMARY_WORKERS: usize = 1;
+// All 4 worker sockets live in PSRAM (`PRIMARY_WORKERS = 0`): `video(...)` has no
+// inline atomics, but `firmware` (`unsafe_code = "forbid"`) has no safe `Box::pin_in`
+// for `ExternalMemory` without altering `Cargo.lock`, so `Box::pin(video(...))`
+// stays in internal RAM and freeing the primary socket buffer yields +18 KiB here.
+const PRIMARY_WORKERS: usize = 0;
 #[cfg(feature = "xbox-ble")]
-const PRIMARY_TX_BYTES: usize = 16 * 1024;
+const PRIMARY_TX_BYTES: usize = 12 * 1024;
 #[cfg(feature = "xbox-ble")]
 const OVERFLOW_TX_BYTES: usize = 16 * 1024;
 
