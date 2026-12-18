@@ -11,7 +11,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::{GPIO12, GPIO13, GPIO14, GPIO15, MCPWM0};
-use rover_drive::Drive;
+use rover_drive::{DEFAULT_SLEW_TICK_MS, Drive, DriveTuning, SlewLimiter};
 use rover_link::DRIVE_DEADMAN_MS;
 use ull_esp_platform::watchdog::Pulse;
 
@@ -22,6 +22,7 @@ use crate::motors::Motors;
 pub static PULSE: Pulse = Pulse::new("drive");
 
 const DEADMAN: Duration = Duration::from_millis(DRIVE_DEADMAN_MS as u64);
+const SLEW_TICK: Duration = Duration::from_millis(DEFAULT_SLEW_TICK_MS);
 const PULSE_STEP: Duration = Duration::from_secs(4);
 const PULSE_BUDGET: Duration = Duration::from_secs(12);
 
@@ -137,8 +138,11 @@ pub fn stop_all() {
 
 #[embassy_executor::task]
 async fn task(mut motors: Motors) {
+    let tuning = DriveTuning::DEFAULT;
+    let mut slew = SlewLimiter::from_tuning(tuning);
     let mut applied = Drive::STOP;
     let mut driver = None;
+    let mut next_step_at: Option<Instant> = None;
     loop {
         PULSE.beat_within(PULSE_BUDGET);
         let now = Instant::now();
@@ -163,22 +167,46 @@ async fn task(mut motors: Motors) {
             }
         });
 
+        let mut step_deadline = None;
         match target {
-            Some((owner, drive)) => {
-                if drive != applied {
-                    motors.set(drive);
+            Some((owner, raw_drive)) => {
+                let floored = tuning.apply_floor(raw_drive);
+                let advance_ramp = next_step_at.is_none_or(|at| now >= at);
+                let next = slew.step_with_tick(floored, advance_ramp);
+                if next != applied {
+                    motors.set(next);
                 }
                 if applied == Drive::STOP || driver != Some(owner) {
                     log::info!(
                         "viewer {owner}: drive left {}, right {}",
-                        drive.left(),
-                        drive.right()
+                        floored.left(),
+                        floored.right()
                     );
                 }
-                applied = drive;
+                applied = next;
                 driver = Some(owner);
+                if next != floored {
+                    let at = match next_step_at {
+                        Some(t) if now < t => t,
+                        Some(t) => {
+                            let candidate = t + SLEW_TICK;
+                            if candidate > now {
+                                candidate
+                            } else {
+                                now + SLEW_TICK
+                            }
+                        }
+                        None => now + SLEW_TICK,
+                    };
+                    next_step_at = Some(at);
+                    step_deadline = Some(at);
+                } else {
+                    next_step_at = None;
+                }
             }
             None => {
+                slew.reset();
+                next_step_at = None;
                 if applied != Drive::STOP {
                     motors.set(Drive::STOP);
                     applied = Drive::STOP;
@@ -200,7 +228,11 @@ async fn task(mut motors: Motors) {
         }
 
         let heartbeat = Instant::now() + PULSE_STEP;
-        let deadline = wake.map_or(heartbeat, |until| until.min(heartbeat));
+        let deadline = [Some(heartbeat), wake, step_deadline]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(heartbeat);
         let _ = select(CHANGED.wait(), Timer::at(deadline)).await;
     }
 }

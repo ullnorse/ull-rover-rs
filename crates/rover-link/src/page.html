@@ -152,7 +152,7 @@ main {
 }
 
 .tabs, .sizes, .keys { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
-.tabs button, .sizes label, .keys button, .pad button, .lamp-key {
+.tabs button, .sizes label, .keys button, .pad button, .lamp-key, .seg button {
   display: grid;
   place-items: center;
   background: var(--key);
@@ -205,12 +205,105 @@ fieldset:disabled { opacity: .45; }
   color: #1c1500;
 }
 
+.drive-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.gp-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--edge);
+  background: var(--key);
+  color: var(--dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  opacity: .5;
+}
+.gp-badge svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
+.gp-badge:empty, .gp-badge span:empty { display: none; }
+.gp-badge[data-state=on] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--body);
+  opacity: 1;
+}
+.seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+.seg button { height: 28px; padding: 0 11px; border-right-width: 0; font-size: 13px; }
+.seg button:first-child { border-radius: 7px 0 0 7px; }
+.seg button:last-child { border-radius: 0 7px 7px 0; border-right-width: 1px; }
+.seg [aria-pressed=true] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--body);
+}
+
+.stick-wrap {
+  display: grid;
+  place-items: center;
+  height: 150px;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.stick-wrap[hidden], .pad[hidden] { display: none; }
+.stick {
+  position: relative;
+  width: 150px;
+  height: 150px;
+  border-radius: 50%;
+  background: var(--key);
+  border: 1px solid var(--edge);
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  cursor: grab;
+}
+.stick[data-active=true] { border-color: var(--ink); cursor: grabbing; }
+.stick-cross, .stick-dead, .stick-puck { position: absolute; pointer-events: none; }
+.stick-cross {
+  inset: 12px;
+  background:
+    linear-gradient(var(--edge), var(--edge)) center / 100% 1px no-repeat,
+    linear-gradient(var(--edge), var(--edge)) center / 1px 100% no-repeat;
+  opacity: .55;
+}
+.stick-dead {
+  left: 50%;
+  top: 50%;
+  width: 18%;
+  height: 18%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px dashed var(--edge);
+  opacity: .65;
+}
+.stick-puck {
+  left: 50%;
+  top: 50%;
+  width: 50px;
+  height: 50px;
+  border-radius: 50%;
+  background: var(--ink);
+  border: 2px solid var(--body);
+  box-shadow: 0 2px 8px rgb(0 0 0 / .28);
+  transform: translate(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px)));
+  transition: transform 90ms ease-out;
+}
+.stick[data-live=true] .stick-puck { transition: none; }
+
 .pad {
   display: grid;
   grid-template-columns: repeat(3, minmax(56px, 74px));
-  grid-template-rows: repeat(3, 52px);
+  grid-template-rows: repeat(3, 46px);
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   touch-action: none;
   -webkit-touch-callout: none;
 }
@@ -228,16 +321,22 @@ fieldset:disabled { opacity: .45; }
 .pad svg, .lamp-key svg { width: 22px; height: 22px; fill: currentColor; pointer-events: none; }
 .lamp-key svg { width: 18px; height: 18px; }
 @media (min-aspect-ratio: 1/1) and (max-height: 480px) {
+  .stick-wrap { height: 130px; }
+  .stick { width: 130px; height: 130px; }
+  .stick-puck { width: 44px; height: 44px; }
   .pad {
     grid-template-columns: repeat(3, minmax(54px, 68px));
-    grid-template-rows: repeat(3, 48px);
+    grid-template-rows: repeat(3, 40px);
     gap: 5px;
   }
 }
 @media (min-aspect-ratio: 1/1) and (min-height: 481px) {
+  .stick-wrap { height: 168px; }
+  .stick { width: 168px; height: 168px; }
+  .stick-puck { width: 54px; height: 54px; }
   .pad {
     grid-template-columns: repeat(3, 76px);
-    grid-template-rows: repeat(3, 56px);
+    grid-template-rows: repeat(3, 52px);
   }
 }
 
@@ -246,7 +345,7 @@ fieldset:disabled { opacity: .45; }
   outline-offset: 2px;
   z-index: 1;
 }
-:disabled, fieldset:disabled label, fieldset:disabled button { cursor: default; }
+:disabled, fieldset:disabled label, fieldset:disabled button, fieldset:disabled .stick { cursor: default; }
 
 .slider { display: grid; grid-template-columns: auto 1fr 2ch; align-items: center; gap: 12px; }
 .speed-bar { grid-template-columns: auto 1fr 4ch auto; gap: 10px; }
@@ -297,7 +396,24 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
     </div>
     <fieldset id="controls" disabled>
       <div class="panel" id="drive-panel" role="tabpanel" aria-labelledby="tab-drive">
-        <div class="pad" id="pad" role="group" aria-label="Drive pad">
+        <div class="drive-head">
+          <button type="button" class="gp-badge" id="gp-badge" aria-label="Controller status">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M6.5 6h11a4.5 4.5 0 0 1 4.4 5.4l-.8 3.8a2.5 2.5 0 0 1-4.3 1.2L15 14.5H9l-1.8 1.9a2.5 2.5 0 0 1-4.3-1.2l-.8-3.8A4.5 4.5 0 0 1 6.5 6zM8 8.2h1.5v1.5H11v1.5H9.5v1.5H8v-1.5H6.5V9.7H8zm8 .8a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm2 2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></svg>
+            <span id="gp-label"></span>
+          </button>
+          <div class="seg" role="group" aria-label="Drive control">
+            <button type="button" id="mode-stick" aria-pressed="true">Stick</button>
+            <button type="button" id="mode-pad" aria-pressed="false">Pad</button>
+          </div>
+        </div>
+        <div class="stick-wrap" id="stick-wrap">
+          <div class="stick" id="stick" role="slider" aria-label="Drive thumbstick" aria-valuetext="0, 0">
+            <div class="stick-cross" aria-hidden="true"></div>
+            <div class="stick-dead" aria-hidden="true"></div>
+            <div class="stick-puck" id="stick-puck"></div>
+          </div>
+        </div>
+        <div class="pad" id="pad" role="group" aria-label="Drive pad" hidden>
           <button type="button" class="up" id="forward" data-throttle="1" data-turn="0" aria-label="Forward" title="W / Up">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5l7 8h-4.5v6h-5v-6H5z"/></svg>
           </button>
@@ -350,7 +466,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
 // The other end of crates/rover-link/src/message.rs.
 const FRAME = 1, STATUS = 2, PONG = 3, STREAM = 4, ACK = 0x81, PING = 0x82, SET = 0x83, DRIVE = 0x84;
 const SIZE = 0, QUALITY = 1, MIRROR = 2, FLIP = 3, FLASH = 4;
-const DRIVE_REPEAT_MS = 120;
+const DRIVE_CHANGE_MS = 40, DRIVE_REPEAT_MS = 120;
 
 const $ = id => document.getElementById(id);
 const picture = $('picture').getContext('2d', { alpha: false, desynchronized: true });
@@ -644,9 +760,12 @@ function reconnect() {
 // A hidden page takes no video. iOS would cut the socket anyway.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    stopDrive();
+    stopGpLoop();
     if (socket) lose();
   } else {
     reconnect();
+    scanGamepads();
   }
 });
 
@@ -705,22 +824,30 @@ $('quality').addEventListener('input', () => {
   }, 150);
 });
 
-for (const [field, key] of keys) {
-  key.addEventListener('click', () => {
-    const on = key.getAttribute('aria-pressed') !== 'true';
-    key.setAttribute('aria-pressed', String(on));
-    if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', String(on));
-    set(field, on ? 1 : 0);
-  });
+function toggleKey(field, key) {
+  if ($('controls').disabled) return;
+  const on = key.getAttribute('aria-pressed') !== 'true';
+  key.setAttribute('aria-pressed', String(on));
+  if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', String(on));
+  set(field, on ? 1 : 0);
 }
-$('flash-drive').addEventListener('click', () => $('flash').click());
+
+for (const [field, key] of keys) {
+  key.addEventListener('click', () => toggleKey(field, key));
+}
+$('flash-drive').addEventListener('click', () => toggleKey(FLASH, $('flash')));
 
 // ---- Mode tabs and driving
 
-let mode = 'drive';
+let mode = 'drive', driveInput = 'stick';
 const heldKeys = new Set();
 const heldPointers = new Map();
-let curThrottle = 0, curTurn = 0, driveTimer = 0;
+let curThrottle = 0, curTurn = 0, sentThrottle = 0, sentTurn = 0;
+let driveTimer = 0, driveTimerMode = 0, lastDriveSentAt = 0;
+let stickPointerId = null, stickX = 0, stickY = 0, stickRawX = 0, stickRawY = 0;
+let gpActiveIndex = null, gpPrevButtons = [], gpRaf = 0, gpHintTimer = 0, gpEStop = false;
+const gpDrive = { x: 0, y: 0, nonZero: false };
+const stickEl = $('stick'), puckEl = $('stick-puck');
 const padDirs = [
   ['forward', 1, 0],
   ['reverse', -1, 0],
@@ -737,16 +864,81 @@ function setMode(next) {
   $('tab-camera').setAttribute('aria-selected', String(!isDrive));
   $('drive-panel').hidden = !isDrive;
   $('camera-panel').hidden = isDrive;
+  if (isDrive) syncDrive(true);
+}
+
+function resetStick() {
+  stickPointerId = null;
+  stickX = stickY = stickRawX = stickRawY = 0;
+  delete stickEl.dataset.active;
+}
+
+function setDriveInput(next) {
+  if (next === driveInput) return;
+  resetStick();
+  heldPointers.clear();
+  driveInput = next;
+  const isStick = driveInput === 'stick';
+  $('mode-stick').setAttribute('aria-pressed', String(isStick));
+  $('mode-pad').setAttribute('aria-pressed', String(!isStick));
+  $('stick-wrap').hidden = !isStick;
+  $('pad').hidden = isStick;
+  syncDrive(true);
 }
 
 $('tab-drive').addEventListener('click', () => setMode('drive'));
 $('tab-camera').addEventListener('click', () => setMode('camera'));
+$('mode-stick').addEventListener('click', () => setDriveInput('stick'));
+$('mode-pad').addEventListener('click', () => setDriveInput('pad'));
+
+const clampDrive = v => Math.max(-1000, Math.min(1000, Math.round(v)));
 
 function sendDrive(throttle, turn) {
   outView.setUint32(0, DRIVE, true);
   outView.setInt16(4, throttle, true);
   outView.setInt16(6, turn, true);
   send(outBuf);
+}
+
+function clearDriveTimer() {
+  if (driveTimer) {
+    clearTimeout(driveTimer);
+    driveTimer = 0;
+  }
+  driveTimerMode = 0;
+}
+
+function sendDriveNow(throttle, turn, now = performance.now()) {
+  curThrottle = sentThrottle = throttle;
+  curTurn = sentTurn = turn;
+  lastDriveSentAt = now;
+  sendDrive(sentThrottle, sentTurn);
+}
+
+function scheduleDriveTimer(now = performance.now()) {
+  clearDriveTimer();
+  if (!connected || mode !== 'drive' || (!curThrottle && !curTurn)) return;
+  const hasChange = curThrottle !== sentThrottle || curTurn !== sentTurn;
+  const period = hasChange ? DRIVE_CHANGE_MS : DRIVE_REPEAT_MS;
+  const delay = Math.max(0, period - (now - lastDriveSentAt));
+  driveTimerMode = hasChange ? 1 : 2;
+  driveTimer = setTimeout(flushDriveTimer, delay);
+}
+
+function flushDriveTimer() {
+  driveTimer = 0;
+  driveTimerMode = 0;
+  if (!connected || mode !== 'drive' || (!curThrottle && !curTurn)) {
+    stopDrive();
+    return;
+  }
+  const now = performance.now();
+  const hasChange = curThrottle !== sentThrottle || curTurn !== sentTurn;
+  const minElapsed = hasChange ? DRIVE_CHANGE_MS - 4 : DRIVE_REPEAT_MS - 10;
+  if (now - lastDriveSentAt >= minElapsed) {
+    sendDriveNow(curThrottle, curTurn, now);
+  }
+  scheduleDriveTimer(now);
 }
 
 function paintPad(dy, dx) {
@@ -757,54 +949,149 @@ function paintPad(dy, dx) {
   }
 }
 
-function syncDrive() {
-  let dy = 0, dx = 0;
-  if (connected && !$('controls').disabled && mode === 'drive') {
-    if (heldKeys.has('up')) dy += 1;
-    if (heldKeys.has('down')) dy -= 1;
-    if (heldKeys.has('right')) dx += 1;
-    if (heldKeys.has('left')) dx -= 1;
-    for (const btn of heldPointers.values()) {
-      dy += Number(btn.dataset.throttle);
-      dx += Number(btn.dataset.turn);
+function paintStick(vx, vy, live) {
+  const w = stickEl.clientWidth;
+  if (!w) return;
+  const maxR = Math.max(1, (w - (puckEl.offsetWidth || w * 0.33)) / 2);
+  const r = Math.hypot(vx, vy);
+  const px = r > 1 ? vx / r : vx;
+  const py = r > 1 ? vy / r : vy;
+  if (live) stickEl.dataset.live = 'true';
+  else delete stickEl.dataset.live;
+  stickEl.style.setProperty('--sx', `${(px * maxR).toFixed(1)}px`);
+  stickEl.style.setProperty('--sy', `${(-py * maxR).toFixed(1)}px`);
+}
+
+function syncDrive(immediate = false) {
+  const canDrive = connected && !$('controls').disabled && mode === 'drive' && !gpEStop;
+  let tx = 0, ty = 0, vx = 0, vy = 0, live = false;
+  if (canDrive) {
+    let kx = 0, ky = 0, px = 0, py = 0;
+    if (heldKeys.has('up')) ky += 1;
+    if (heldKeys.has('down')) ky -= 1;
+    if (heldKeys.has('right')) kx += 1;
+    if (heldKeys.has('left')) kx -= 1;
+    if (driveInput === 'pad') {
+      for (const btn of heldPointers.values()) {
+        py += Number(btn.dataset.throttle);
+        px += Number(btn.dataset.turn);
+      }
     }
-    dy = Math.sign(dy);
-    dx = Math.sign(dx);
+    const dy = Math.sign(ky + py), dx = Math.sign(kx + px);
+    if (dy !== 0 || dx !== 0) {
+      tx = vx = dx;
+      ty = vy = dy;
+      live = true;
+    } else if (driveInput === 'stick' && stickPointerId !== null) {
+      tx = stickX;
+      ty = stickY;
+      vx = stickRawX;
+      vy = stickRawY;
+      live = true;
+    } else if (gpDrive.nonZero) {
+      tx = vx = gpDrive.x;
+      ty = vy = gpDrive.y;
+      live = true;
+    }
   }
-  paintPad(dy, dx);
+
+  if (driveInput === 'pad') paintPad(Math.sign(ty), Math.sign(tx));
+  else paintStick(vx, vy, live);
+
   const speed = Number($('speed').value) * 10;
-  const throttle = dy * speed, turn = dx * speed;
+  const throttle = clampDrive(ty * speed), turn = clampDrive(tx * speed);
   if (!throttle && !turn) {
-    if (driveTimer) { clearInterval(driveTimer); driveTimer = 0; }
-    if (curThrottle || curTurn) {
-      curThrottle = curTurn = 0;
-      sendDrive(0, 0);
-    }
+    clearDriveTimer();
+    curThrottle = curTurn = 0;
+    if (sentThrottle || sentTurn) sendDriveNow(0, 0);
     return;
   }
-  if (throttle !== curThrottle || turn !== curTurn) {
-    curThrottle = throttle;
-    curTurn = turn;
-    sendDrive(curThrottle, curTurn);
-    if (driveTimer) clearInterval(driveTimer);
-    driveTimer = setInterval(() => {
-      if (!connected || mode !== 'drive' || (!curThrottle && !curTurn)) {
-        stopDrive();
-        return;
-      }
-      sendDrive(curThrottle, curTurn);
-    }, DRIVE_REPEAT_MS);
+
+  const now = performance.now();
+  curThrottle = throttle;
+  curTurn = turn;
+  if ((!sentThrottle && !sentTurn) || immediate) {
+    sendDriveNow(throttle, turn, now);
+    scheduleDriveTimer(now);
+  } else if (throttle !== sentThrottle || turn !== sentTurn) {
+    if (now - lastDriveSentAt >= DRIVE_CHANGE_MS) {
+      sendDriveNow(throttle, turn, now);
+      scheduleDriveTimer(now);
+    } else if (driveTimerMode !== 1) {
+      scheduleDriveTimer(now);
+    }
+  } else if (now - lastDriveSentAt >= DRIVE_REPEAT_MS) {
+    sendDriveNow(throttle, turn, now);
+    scheduleDriveTimer(now);
+  } else if (driveTimerMode !== 2) {
+    scheduleDriveTimer(now);
   }
 }
 
 function stopDrive(force = false) {
   heldKeys.clear();
   heldPointers.clear();
-  if (driveTimer) { clearInterval(driveTimer); driveTimer = 0; }
-  const wasDriving = curThrottle !== 0 || curTurn !== 0;
-  curThrottle = curTurn = 0;
+  resetStick();
+  gpDrive.x = gpDrive.y = 0;
+  gpDrive.nonZero = false;
+  clearDriveTimer();
+  const wasDriving = curThrottle !== 0 || curTurn !== 0 || sentThrottle !== 0 || sentTurn !== 0;
+  curThrottle = curTurn = sentThrottle = sentTurn = 0;
   paintPad(0, 0);
-  if (wasDriving || force) sendDrive(0, 0);
+  paintStick(0, 0, false);
+  if (wasDriving || force) {
+    lastDriveSentAt = performance.now();
+    sendDrive(0, 0);
+  }
+}
+
+function updateStickFromEvent(e) {
+  const rect = stickEl.getBoundingClientRect();
+  const maxR = Math.max(1, (rect.width - (puckEl.offsetWidth || rect.width * 0.33)) / 2);
+  let nx = (e.clientX - (rect.left + rect.width / 2)) / maxR;
+  let ny = -(e.clientY - (rect.top + rect.height / 2)) / maxR;
+  const r = Math.hypot(nx, ny);
+  if (r > 1) {
+    nx /= r;
+    ny /= r;
+  }
+  const dead = 0.08;
+  if (r <= dead) {
+    stickX = stickY = 0;
+  } else {
+    const clampedR = Math.min(1, r);
+    const scale = ((clampedR - dead) / (1 - dead)) / clampedR;
+    stickX = nx * scale;
+    stickY = ny * scale;
+  }
+  stickRawX = nx;
+  stickRawY = ny;
+}
+
+stickEl.addEventListener('contextmenu', e => e.preventDefault());
+stickEl.addEventListener('pointerdown', e => {
+  if (!connected || $('controls').disabled || driveInput !== 'stick') return;
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  if (stickPointerId !== null) return;
+  e.preventDefault();
+  try { stickEl.setPointerCapture(e.pointerId); } catch {}
+  stickPointerId = e.pointerId;
+  stickEl.dataset.active = 'true';
+  updateStickFromEvent(e);
+  syncDrive();
+});
+stickEl.addEventListener('pointermove', e => {
+  if (e.pointerId !== stickPointerId) return;
+  e.preventDefault();
+  updateStickFromEvent(e);
+  syncDrive();
+});
+for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+  stickEl.addEventListener(type, e => {
+    if (e.pointerId !== stickPointerId) return;
+    resetStick();
+    syncDrive(true);
+  });
 }
 
 $('pad').addEventListener('contextmenu', e => e.preventDefault());
@@ -816,11 +1103,11 @@ for (const [id] of padDirs) {
     e.preventDefault();
     try { btn.setPointerCapture(e.pointerId); } catch {}
     heldPointers.set(e.pointerId, btn);
-    syncDrive();
+    syncDrive(true);
   });
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
     btn.addEventListener(type, e => {
-      if (heldPointers.delete(e.pointerId)) syncDrive();
+      if (heldPointers.delete(e.pointerId)) syncDrive(true);
     });
   }
 }
@@ -836,9 +1123,19 @@ for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
   $('stop').addEventListener(type, () => { delete $('stop').dataset.active; });
 }
 
+function stepSpeed(delta) {
+  const el = $('speed');
+  const min = Number(el.min) || 0, max = Number(el.max) || 100;
+  const next = Math.max(min, Math.min(max, Number(el.value) + delta));
+  if (next === Number(el.value)) return;
+  el.value = String(next);
+  $('speed-out').textContent = `${next}%`;
+  if (curThrottle || curTurn) syncDrive(true);
+}
+
 $('speed').addEventListener('input', () => {
   $('speed-out').textContent = `${$('speed').value}%`;
-  if (curThrottle || curTurn) syncDrive();
+  if (curThrottle || curTurn) syncDrive(true);
 });
 
 const DRIVE_KEYS = {
@@ -849,6 +1146,7 @@ const DRIVE_KEYS = {
 };
 
 addEventListener('keydown', e => {
+  scanGamepads();
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
   if (k === ' ') {
@@ -864,24 +1162,181 @@ addEventListener('keydown', e => {
       e.preventDefault();
       if (!heldKeys.has(dir)) {
         heldKeys.add(dir);
-        syncDrive();
+        syncDrive(true);
       }
     }
     return;
   }
   if (e.repeat) return;
-  const key = { m: $('mirror'), f: $('flip'), l: $('flash') }[k] || radios[e.key - 1];
-  if (key) key.click();
+  const toggle = { m: [MIRROR, $('mirror')], f: [FLIP, $('flip')], l: [FLASH, $('flash')] }[k];
+  if (toggle) { toggleKey(toggle[0], toggle[1]); return; }
+  const radio = radios[e.key - 1];
+  if (radio) radio.click();
 });
 
 addEventListener('keyup', e => {
   const dir = DRIVE_KEYS[e.key.toLowerCase()];
-  if (dir && heldKeys.delete(dir)) syncDrive();
+  if (dir && heldKeys.delete(dir)) syncDrive(true);
 });
 
-addEventListener('blur', () => stopDrive());
-addEventListener('pagehide', () => stopDrive());
+// ---- Gamepad API
 
+function safeGetGamepads() {
+  if (!navigator.getGamepads) return [];
+  try { return [...navigator.getGamepads()]; } catch { return []; }
+}
+
+function shapeAxis(raw, dead) {
+  const abs = Math.abs(raw);
+  if (abs <= dead) return 0;
+  const u = Math.min(1, (abs - dead) / (1 - dead));
+  return Math.sign(raw) * (0.5 * u + 0.5 * u * u * u);
+}
+
+function shapeTrigger(raw, dead = 0.05) {
+  if (raw <= dead) return 0;
+  return Math.min(1, (raw - dead) / (1 - dead));
+}
+
+function updateGpBadge(gp, hint = '') {
+  const badge = $('gp-badge'), label = $('gp-label');
+  if (gp) {
+    clearTimeout(gpHintTimer);
+    badge.dataset.state = 'on';
+    label.textContent = /xbox|xinput|045e/i.test(gp.id || '') ? 'Xbox' : 'Controller';
+    badge.title = gp.id || 'Controller connected';
+  } else {
+    delete badge.dataset.state;
+    label.textContent = hint;
+    badge.title = !window.isSecureContext
+      ? 'Gamepad requires HTTPS'
+      : (!navigator.getGamepads ? 'Gamepad API unavailable' : 'Press any gamepad button');
+  }
+}
+
+function stopGpLoop() {
+  if (gpRaf) { cancelAnimationFrame(gpRaf); gpRaf = 0; }
+}
+
+function startGpLoop() {
+  if (!gpRaf && !document.hidden) gpRaf = requestAnimationFrame(pollGamepad);
+}
+
+function scanGamepads() {
+  const gp = safeGetGamepads().find(p => p && p.connected) || null;
+  if (gp) {
+    if (gpActiveIndex === null) {
+      gpActiveIndex = gp.index;
+      gpPrevButtons = [];
+    }
+    updateGpBadge(gp);
+    startGpLoop();
+  } else if (gpActiveIndex === null) {
+    updateGpBadge(null, $('gp-label').textContent);
+  }
+  return gp;
+}
+
+function pollGamepad() {
+  gpRaf = 0;
+  if (document.hidden) return;
+  const pads = safeGetGamepads();
+  const gp = (gpActiveIndex !== null ? pads[gpActiveIndex] : null)
+    || pads.find(p => p && p.connected)
+    || null;
+  if (!gp || !gp.connected) {
+    const wasNonZero = gpDrive.nonZero;
+    gpActiveIndex = null;
+    gpPrevButtons = [];
+    gpEStop = false;
+    gpDrive.x = gpDrive.y = 0;
+    gpDrive.nonZero = false;
+    updateGpBadge(null);
+    if (wasNonZero) syncDrive(true);
+    return;
+  }
+
+  if (gp.index !== gpActiveIndex) {
+    gpActiveIndex = gp.index;
+    gpPrevButtons = [];
+  }
+  updateGpBadge(gp);
+
+  const btns = gp.buttons || [];
+  const pressed = i => Boolean(btns[i]?.pressed);
+  const rising = i => pressed(i) && !gpPrevButtons[i];
+
+  if (connected && !$('controls').disabled) {
+    if (rising(4)) stepSpeed(-10);
+    if (rising(5)) stepSpeed(10);
+    if (rising(2) || rising(3)) toggleKey(FLASH, $('flash'));
+  }
+
+  const eStop = pressed(1);
+  gpEStop = eStop;
+  if (eStop && !gpPrevButtons[1] && connected && !$('controls').disabled) stopDrive(true);
+
+  const gpWasNonZero = gpDrive.nonZero;
+  if (eStop) {
+    gpDrive.x = gpDrive.y = 0;
+    gpDrive.nonZero = false;
+  } else {
+    const rt = btns[7]?.value ?? 0, lt = btns[6]?.value ?? 0;
+    const trig = rt - lt;
+    const y = Math.abs(trig) > 0.05
+      ? Math.sign(trig) * shapeTrigger(Math.abs(trig), 0.05)
+      : shapeAxis(-(gp.axes?.[1] ?? 0), 0.12);
+    const x = shapeAxis(gp.axes?.[0] ?? 0, 0.12);
+    gpDrive.x = x;
+    gpDrive.y = y;
+    gpDrive.nonZero = x !== 0 || y !== 0;
+  }
+
+  gpPrevButtons = btns.map(b => Boolean(b?.pressed));
+  if (gpDrive.nonZero || gpWasNonZero) syncDrive(gpWasNonZero && !gpDrive.nonZero);
+  gpRaf = requestAnimationFrame(pollGamepad);
+}
+
+$('gp-badge').addEventListener('click', () => {
+  if (scanGamepads()) return;
+  const msg = !window.isSecureContext
+    ? 'HTTPS needed'
+    : (!navigator.getGamepads ? 'Unsupported' : 'Press a button');
+  updateGpBadge(null, msg);
+  clearTimeout(gpHintTimer);
+  gpHintTimer = setTimeout(() => {
+    if (gpActiveIndex === null) updateGpBadge(null, '');
+  }, 2500);
+});
+
+addEventListener('pointerdown', () => scanGamepads(), { passive: true });
+addEventListener('gamepadconnected', e => {
+  gpActiveIndex = e.gamepad.index;
+  gpPrevButtons = [];
+  updateGpBadge(e.gamepad);
+  startGpLoop();
+});
+addEventListener('gamepaddisconnected', e => {
+  if (e.gamepad.index !== gpActiveIndex) return;
+  const wasNonZero = gpDrive.nonZero;
+  gpActiveIndex = null;
+  gpPrevButtons = [];
+  gpEStop = false;
+  gpDrive.x = gpDrive.y = 0;
+  gpDrive.nonZero = false;
+  if (wasNonZero) syncDrive(true);
+  if (!scanGamepads()) {
+    stopGpLoop();
+    updateGpBadge(null);
+  }
+});
+
+addEventListener('focus', () => scanGamepads());
+addEventListener('blur', () => stopDrive());
+addEventListener('pagehide', () => { stopDrive(); stopGpLoop(); });
+
+updateGpBadge(null);
+scanGamepads();
 sizeStrip();
 connect();
 </script>
