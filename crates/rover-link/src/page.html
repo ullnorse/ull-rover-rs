@@ -242,6 +242,12 @@ fieldset:disabled { opacity: .45; }
 .gp-badge[data-state=scanning] {
   opacity: 1;
 }
+.gp-badge[data-state=estop] {
+  background: #c2321c;
+  border-color: #c2321c;
+  color: #fff;
+  opacity: 1;
+}
 .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
 .seg button { height: 28px; padding: 0 11px; border-right-width: 0; font-size: 13px; }
 .seg button:first-child { border-radius: 7px 0 0 7px; }
@@ -301,10 +307,18 @@ fieldset:disabled { opacity: .45; }
   background: var(--ink);
   border: 2px solid var(--body);
   box-shadow: 0 2px 8px rgb(0 0 0 / .28);
-  transform: translate(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px)));
+  transform: translate3d(calc(-50% + var(--sx, 0px)), calc(-50% + var(--sy, 0px)), 0);
   transition: transform 90ms ease-out;
 }
 .stick[data-live=true] .stick-puck { transition: none; }
+.stick[data-ble=true] {
+  border-color: #1f8a4c;
+  box-shadow: 0 0 0 3px rgb(31 138 76 / .28);
+}
+.stick[data-ble=true] .stick-puck {
+  background: #1f8a4c;
+  box-shadow: 0 0 0 3px rgb(31 138 76 / .32), 0 2px 8px rgb(0 0 0 / .28);
+}
 
 .pad {
   display: grid;
@@ -382,6 +396,117 @@ input[type=range]::-webkit-slider-thumb {
   background: var(--ink);
 }
 input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; border-radius: 5px; background: var(--ink); }
+
+.fpv-enter {
+  position: absolute;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .18);
+  background: rgba(15, 18, 22, .58);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #eef3f5;
+  font: 600 12px/1 system-ui, sans-serif;
+  letter-spacing: .03em;
+  cursor: pointer;
+}
+.fpv-enter svg { width: 15px; height: 15px; fill: currentColor; }
+.fpv-hud {
+  display: none;
+  position: absolute;
+  inset: 0;
+  padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  pointer-events: none;
+  z-index: 3;
+}
+body.fpv .fpv-enter, body.fpv .console { display: none; }
+body.fpv .fpv-hud { display: flex; flex-direction: column; justify-content: space-between; }
+body.fpv main { display: block; padding: 0; }
+body.fpv .screen {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  background: #000;
+  z-index: 10;
+}
+.fpv-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fpv-right { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.fpv-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, .16);
+  background: rgba(15, 18, 22, .58);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #eef3f5;
+  font: 600 13px/1 system-ui, sans-serif;
+  pointer-events: auto;
+  white-space: nowrap;
+}
+button.fpv-pill { cursor: pointer; }
+.fpv-pill svg { width: 16px; height: 16px; fill: currentColor; flex: none; }
+.fpv-stats { font-variant-numeric: tabular-nums; pointer-events: none; }
+.fpv-stats[data-dim=true] { opacity: .6; }
+.fpv-xbox[hidden], .fpv-reticle[hidden] { display: none; }
+.fpv-xbox[data-state=ble] { background: rgba(31, 138, 76, .82); border-color: rgba(88, 214, 141, .5); color: #fff; }
+.fpv-xbox[data-state=estop] { background: rgba(194, 50, 28, .88); border-color: rgba(255, 122, 94, .6); color: #fff; }
+.fpv-xbox[data-state=scanning] { opacity: .82; }
+.fpv-flash, .fpv-exit { width: 32px; padding: 0; justify-content: center; }
+.fpv-flash[aria-pressed=true] { background: var(--lamp); border-color: var(--lamp); color: #1c1500; }
+.fpv-reticle {
+  position: relative;
+  align-self: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, .24);
+  background: rgba(15, 18, 22, .42);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  background-image:
+    linear-gradient(rgba(255, 255, 255, .22), rgba(255, 255, 255, .22)),
+    linear-gradient(rgba(255, 255, 255, .22), rgba(255, 255, 255, .22));
+  background-position: center;
+  background-size: 72% 1px, 1px 72%;
+  background-repeat: no-repeat;
+}
+.fpv-reticle[data-estop=true] { border-color: rgba(255, 92, 68, .75); }
+.fpv-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: #27c468;
+  box-shadow: 0 0 8px rgba(39, 196, 104, .85);
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+}
+.fpv-reticle[data-estop=true] .fpv-dot {
+  background: #ff5c44;
+  box-shadow: 0 0 8px rgba(255, 92, 68, .85);
+}
 </style>
 </head>
 <body>
@@ -389,6 +514,30 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 32px; border: 0; bord
   <div class="screen">
     <canvas id="picture" width="800" height="600" role="img" aria-label="Camera picture"></canvas>
     <div class="state" id="state" role="status"><b id="title">Connecting</b><span id="detail"></span></div>
+    <button type="button" class="fpv-enter" id="fpv-enter" aria-label="Full-screen FPV mode" title="FPV cockpit (V)">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5v2H6v3H4zm11-5h5v5h-2V6h-3V4zM4 15h2v3h3v2H4v-5zm14 3v-3h2v5h-5v-2h3z"/></svg>
+      <span>FPV</span>
+    </button>
+    <div class="fpv-hud" id="fpv-hud">
+      <div class="fpv-top">
+        <div class="fpv-pill fpv-stats" id="fpv-stats" data-dim="true">– fps · – ms</div>
+        <div class="fpv-right">
+          <button type="button" class="fpv-pill fpv-xbox" id="fpv-xbox" aria-label="Xbox BLE status" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M6.5 6h11a4.5 4.5 0 0 1 4.4 5.4l-.8 3.8a2.5 2.5 0 0 1-4.3 1.2L15 14.5H9l-1.8 1.9a2.5 2.5 0 0 1-4.3-1.2l-.8-3.8A4.5 4.5 0 0 1 6.5 6zM8 8.2h1.5v1.5H11v1.5H9.5v1.5H8v-1.5H6.5V9.7H8zm8 .8a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm2 2a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></svg>
+            <span id="fpv-xbox-label"></span>
+          </button>
+          <button type="button" class="fpv-pill fpv-flash" id="fpv-flash" aria-pressed="false" aria-label="Headlight" title="Headlight (L)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L5 13h6l-1 9 9-11h-6z"/></svg>
+          </button>
+          <button type="button" class="fpv-pill fpv-exit" id="fpv-exit" aria-label="Exit FPV mode" title="Exit FPV (Esc)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.3 7.1L13.4 12l4.9 4.9-1.4 1.4L12 13.4l-4.9 4.9-1.4-1.4L10.6 12 5.7 7.1 7.1 5.7 12 10.6l4.9-4.9z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="fpv-reticle" id="fpv-reticle" aria-hidden="true" hidden>
+        <div class="fpv-dot" id="fpv-dot"></div>
+      </div>
+    </div>
   </div>
   <section class="console" aria-label="Rover">
     <dl class="readouts" id="readouts">
@@ -522,7 +671,12 @@ function lose() {
   $('controls').disabled = true;
   xboxSupported = null;
   xboxState = 'unsupported';
+  xboxSpeed = 50;
+  xboxEstop = false;
+  xboxThrottle = 0;
+  xboxTurn = 0;
   updateGpBadge(activeWebGamepad());
+  syncXboxVisuals();
   // Quick at first, then every 2 s.
   retryMs = Math.min(2000, retryMs * 2 || 250);
   retryAt = performance.now() + retryMs;
@@ -709,11 +863,20 @@ function readouts() {
   // Intervals, not frames: 25 fps reads 25 wherever the second starts.
   const fps = n > 1 ? (n - 1) * 1000 / (drawn[n - 1].at - drawn[0].at) : n;
   const live = connected && n > 0;
-  text('fps', live ? String(Math.round(fps)) : '–');
+  const fpsStr = live ? String(Math.round(fps)) : '–';
+  const latStr = live ? String(Math.round(drawn.reduce((sum, d) => sum + d.latency, 0) / n)) : '–';
+  const sigStr = connected && rssi ? String(rssi).replace('-', '−') : '';
+  text('fps', fpsStr);
   text('capture', live && captureFps ? `of ${Math.round(captureFps)}` : '');
-  text('latency', live ? String(Math.round(drawn.reduce((sum, d) => sum + d.latency, 0) / n)) : '–');
+  text('latency', latStr);
   text('resolution', live ? `${picture.canvas.width}×${picture.canvas.height}` : '–');
-  text('signal', connected && rssi ? String(rssi).replace('-', '−') : '–');
+  text('signal', sigStr || '–');
+  const fpvTxt = live
+    ? `${fpsStr} fps \u00b7 ${latStr} ms${sigStr ? ` \u00b7 ${sigStr} dBm` : ''}`
+    : '\u2013 fps \u00b7 \u2013 ms';
+  if (fpvStatsEl.textContent !== fpvTxt) fpvStatsEl.textContent = fpvTxt;
+  const dim = live ? 'false' : 'true';
+  if (fpvStatsEl.dataset.dim !== dim) fpvStatsEl.dataset.dim = dim;
 }
 
 const seconds = since => `${Math.max(1, Math.floor((performance.now() - since) / 1000))} s`;
@@ -824,17 +987,34 @@ function applyStatus(dv) {
     if (settled(field)) {
       const pressed = String((toggles >> bit & 1) === 1);
       key.setAttribute('aria-pressed', pressed);
-      if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', pressed);
+      if (field === FLASH) {
+        $('flash-drive').setAttribute('aria-pressed', pressed);
+        if (fpvFlashEl.getAttribute('aria-pressed') !== pressed) fpvFlashEl.setAttribute('aria-pressed', pressed);
+      }
     }
   });
   const xboxCode = dv.getUint8(7);
   const nextXboxSupported = xboxCode > 0;
   const nextXboxState = ['unsupported', 'idle', 'scanning', 'connecting', 'connected'][xboxCode] || 'unsupported';
-  if (nextXboxSupported !== xboxSupported || nextXboxState !== xboxState) {
-    xboxSupported = nextXboxSupported;
-    xboxState = nextXboxState;
-    updateGpBadge(activeWebGamepad());
+  let nextSpeed = xboxSpeed, nextEstop = false, nextThrottle = 0, nextTurn = 0;
+  if (dv.byteLength >= 11 && nextXboxState === 'connected') {
+    const xboxFlags = dv.getUint8(8);
+    nextSpeed = xboxFlags & 0x7f;
+    nextEstop = (xboxFlags & 0x80) !== 0;
+    nextThrottle = dv.getInt8(9);
+    nextTurn = dv.getInt8(10);
   }
+  const stateChanged = nextXboxSupported !== xboxSupported || nextXboxState !== xboxState
+    || nextSpeed !== xboxSpeed || nextEstop !== xboxEstop;
+  const vecChanged = nextThrottle !== xboxThrottle || nextTurn !== xboxTurn;
+  xboxSupported = nextXboxSupported;
+  xboxState = nextXboxState;
+  xboxSpeed = nextSpeed;
+  xboxEstop = nextEstop;
+  xboxThrottle = nextThrottle;
+  xboxTurn = nextTurn;
+  if (stateChanged) updateGpBadge(activeWebGamepad());
+  if (stateChanged || vecChanged) syncXboxVisuals();
 }
 
 function showQuality(value) {
@@ -859,21 +1039,26 @@ function toggleKey(field, key) {
   if ($('controls').disabled) return;
   const on = key.getAttribute('aria-pressed') !== 'true';
   key.setAttribute('aria-pressed', String(on));
-  if (field === FLASH) $('flash-drive').setAttribute('aria-pressed', String(on));
+  if (field === FLASH) {
+    $('flash-drive').setAttribute('aria-pressed', String(on));
+    fpvFlashEl.setAttribute('aria-pressed', String(on));
+  }
   set(field, on ? 1 : 0);
 }
 
 for (const [field, key] of keys) {
   key.addEventListener('click', () => toggleKey(field, key));
 }
-$('flash-drive').addEventListener('pointerdown', e => {
-  if (e.pointerType === 'mouse' && e.button !== 0) return;
-  e.preventDefault();
-  toggleKey(FLASH, $('flash'));
-});
-$('flash-drive').addEventListener('click', e => {
-  if (e.detail === 0) toggleKey(FLASH, $('flash'));
-});
+for (const btn of [$('flash-drive'), $('fpv-flash')]) {
+  btn.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    toggleKey(FLASH, $('flash'));
+  });
+  btn.addEventListener('click', e => {
+    if (e.detail === 0) toggleKey(FLASH, $('flash'));
+  });
+}
 
 // ---- Mode tabs and driving
 
@@ -885,8 +1070,15 @@ let driveTimer = 0, driveTimerMode = 0, lastDriveSentAt = 0;
 let stickPointerId = null, stickX = 0, stickY = 0, stickRawX = 0, stickRawY = 0, stickBox = null;
 let gpActiveIndex = null, gpPrevButtons = [], gpRaf = 0, gpHintTimer = 0, gpEStop = false;
 let xboxSupported = null, xboxState = 'unsupported';
+let xboxSpeed = 50, xboxEstop = false, xboxThrottle = 0, xboxTurn = 0;
+let fpvMode = false, fpvFull = false;
+let lastSx = '', lastSy = '', lastStickLive = false, lastStickBle = false;
+let lastFpvXboxShown = false, lastFpvXboxState = '', lastFpvXboxLabel = '';
+let lastReticleShown = false, lastReticleEstop = false, lastDotTransform = '';
 const gpDrive = { x: 0, y: 0, nonZero: false };
 const stickEl = $('stick'), puckEl = $('stick-puck');
+const fpvStatsEl = $('fpv-stats'), fpvXboxEl = $('fpv-xbox'), fpvXboxLabelEl = $('fpv-xbox-label');
+const fpvFlashEl = $('fpv-flash'), fpvReticleEl = $('fpv-reticle'), fpvDotEl = $('fpv-dot');
 const padDirs = [
   ['forward', 1, 0],
   ['reverse', -1, 0],
@@ -1005,16 +1197,91 @@ function measureStick() {
 
 new ResizeObserver(measureStick).observe(stickEl);
 
-function paintStick(vx, vy, live) {
+function paintStick(vx, vy, live, ble = false) {
   const maxR = (stickBox || measureStick())?.maxR;
   if (!maxR) return;
   const r = Math.hypot(vx, vy);
   const px = r > 1 ? vx / r : vx;
   const py = r > 1 ? vy / r : vy;
-  if (live) stickEl.dataset.live = 'true';
-  else delete stickEl.dataset.live;
-  stickEl.style.setProperty('--sx', `${(px * maxR).toFixed(1)}px`);
-  stickEl.style.setProperty('--sy', `${(-py * maxR).toFixed(1)}px`);
+  const sx = `${(px * maxR).toFixed(1)}px`;
+  const sy = `${(-py * maxR).toFixed(1)}px`;
+  if (live !== lastStickLive) {
+    lastStickLive = live;
+    if (live) stickEl.dataset.live = 'true';
+    else delete stickEl.dataset.live;
+  }
+  if (ble !== lastStickBle) {
+    lastStickBle = ble;
+    if (ble) stickEl.dataset.ble = 'true';
+    else delete stickEl.dataset.ble;
+  }
+  if (sx !== lastSx) { lastSx = sx; stickEl.style.setProperty('--sx', sx); }
+  if (sy !== lastSy) { lastSy = sy; stickEl.style.setProperty('--sy', sy); }
+}
+
+function bleMirrorActive() {
+  return connected && xboxState === 'connected' && !xboxEstop && (xboxThrottle !== 0 || xboxTurn !== 0);
+}
+
+function syncXboxVisuals() {
+  if (driveInput === 'stick' && stickPointerId === null && !gpDrive.nonZero && !heldKeys.size && !heldPointers.size) {
+    if (bleMirrorActive()) paintStick(xboxTurn / 100, xboxThrottle / 100, false, true);
+    else paintStick(0, 0, false, false);
+  } else if (lastStickBle) {
+    lastStickBle = false;
+    delete stickEl.dataset.ble;
+  }
+  const showXbox = Boolean(xboxSupported);
+  if (showXbox !== lastFpvXboxShown) {
+    lastFpvXboxShown = showXbox;
+    fpvXboxEl.hidden = !showXbox;
+  }
+  if (showXbox) {
+    let st = '', lbl = 'Pair Xbox';
+    if (xboxState === 'connected') {
+      if (xboxEstop) { st = 'estop'; lbl = 'E-STOP'; }
+      else { st = 'ble'; lbl = `Xbox \u00b7 BLE \u00b7 ${xboxSpeed}%`; }
+    } else if (xboxState === 'scanning') {
+      st = 'scanning'; lbl = 'Scanning\u2026';
+    } else if (xboxState === 'connecting') {
+      st = 'scanning'; lbl = 'Connecting\u2026';
+    }
+    if (st !== lastFpvXboxState) {
+      lastFpvXboxState = st;
+      if (st) fpvXboxEl.dataset.state = st;
+      else delete fpvXboxEl.dataset.state;
+    }
+    if (lbl !== lastFpvXboxLabel) {
+      lastFpvXboxLabel = lbl;
+      fpvXboxLabelEl.textContent = lbl;
+    }
+  }
+  const showReticle = xboxState === 'connected' || gpActiveIndex !== null;
+  if (showReticle !== lastReticleShown) {
+    lastReticleShown = showReticle;
+    fpvReticleEl.hidden = !showReticle;
+  }
+  if (showReticle) {
+    const estopActive = gpActiveIndex !== null ? gpEStop : xboxEstop;
+    if (estopActive !== lastReticleEstop) {
+      lastReticleEstop = estopActive;
+      if (estopActive) fpvReticleEl.dataset.estop = 'true';
+      else delete fpvReticleEl.dataset.estop;
+    }
+    let vx = 0, vy = 0;
+    if (!estopActive) {
+      if (gpActiveIndex !== null && gpDrive.nonZero) { vx = gpDrive.x; vy = gpDrive.y; }
+      else if (xboxState === 'connected') { vx = xboxTurn / 100; vy = xboxThrottle / 100; }
+    }
+    const r = Math.hypot(vx, vy);
+    const px = r > 1 ? vx / r : vx;
+    const py = r > 1 ? vy / r : vy;
+    const tx = `translate3d(${(px * 24).toFixed(1)}px, ${(-py * 24).toFixed(1)}px, 0)`;
+    if (tx !== lastDotTransform) {
+      lastDotTransform = tx;
+      fpvDotEl.style.transform = tx;
+    }
+  }
 }
 
 function syncDrive(immediate = false) {
@@ -1051,7 +1318,8 @@ function syncDrive(immediate = false) {
   }
 
   if (driveInput === 'pad') paintPad(Math.sign(ty), Math.sign(tx));
-  else paintStick(vx, vy, live);
+  else if (!live && bleMirrorActive()) paintStick(xboxTurn / 100, xboxThrottle / 100, false, true);
+  else paintStick(vx, vy, live, false);
 
   const speed = Number($('speed').value) * 10;
   const throttle = clampDrive(ty * speed), turn = clampDrive(tx * speed);
@@ -1205,6 +1473,15 @@ addEventListener('keydown', e => {
   scanGamepads();
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
+  if (k === 'escape' && fpvMode) {
+    e.preventDefault();
+    setFpv(false);
+    return;
+  }
+  if (k === 'v' && !e.repeat) {
+    setFpv(!fpvMode);
+    return;
+  }
   if (k === ' ') {
     if (connected && !$('controls').disabled) {
       e.preventDefault();
@@ -1269,9 +1546,15 @@ function updateGpBadge(gp, hint = '') {
     badge.title = gp.id || 'Controller connected';
   } else if (xboxSupported && !hint) {
     if (xboxState === 'connected') {
-      badge.dataset.state = 'ble';
-      label.textContent = 'Xbox \u00b7 BLE';
-      badge.title = 'Xbox controller connected over BLE (tap to re-pair)';
+      if (xboxEstop) {
+        badge.dataset.state = 'estop';
+        label.textContent = 'E-STOP';
+        badge.title = 'Emergency stop active (B held) \u2014 tap to re-pair Xbox';
+      } else {
+        badge.dataset.state = 'ble';
+        label.textContent = `Xbox \u00b7 BLE \u00b7 ${xboxSpeed}%`;
+        badge.title = 'Xbox controller connected over BLE (tap to re-pair)';
+      }
     } else if (xboxState === 'scanning') {
       badge.dataset.state = 'scanning';
       label.textContent = 'Scanning...';
@@ -1310,6 +1593,7 @@ function scanGamepads() {
       gpPrevButtons = [];
     }
     updateGpBadge(gp);
+    syncXboxVisuals();
     startGpLoop();
   } else if (gpActiveIndex === null) {
     updateGpBadge(null, $('gp-label').textContent);
@@ -1332,6 +1616,7 @@ function pollGamepad() {
     gpDrive.x = gpDrive.y = 0;
     gpDrive.nonZero = false;
     updateGpBadge(null);
+    syncXboxVisuals();
     if (wasNonZero) syncDrive(true);
     return;
   }
@@ -1374,20 +1659,28 @@ function pollGamepad() {
 
   gpPrevButtons = btns.map(b => Boolean(b?.pressed));
   if (gpDrive.nonZero || gpWasNonZero) syncDrive(gpWasNonZero && !gpDrive.nonZero);
+  if (fpvMode && (gpDrive.nonZero || gpWasNonZero || eStop !== lastReticleEstop)) syncXboxVisuals();
   gpRaf = requestAnimationFrame(pollGamepad);
+}
+
+function requestXboxPair() {
+  if (!connected || !xboxSupported) return false;
+  send(new Uint8Array([XBOX_PAIR, 0, 0, 0]));
+  if (xboxState === 'idle' || xboxState === 'connected') {
+    xboxState = 'scanning';
+    xboxEstop = false;
+    xboxThrottle = 0;
+    xboxTurn = 0;
+    clearTimeout(gpHintTimer);
+    updateGpBadge(activeWebGamepad());
+    syncXboxVisuals();
+  }
+  return true;
 }
 
 $('gp-badge').addEventListener('click', () => {
   if (scanGamepads()) return;
-  if (connected && xboxSupported) {
-    send(new Uint8Array([XBOX_PAIR, 0, 0, 0]));
-    if (xboxState === 'idle' || xboxState === 'connected') {
-      xboxState = 'scanning';
-      clearTimeout(gpHintTimer);
-      updateGpBadge(null);
-    }
-    return;
-  }
+  if (requestXboxPair()) return;
   const msg = !window.isSecureContext
     ? 'HTTPS needed'
     : (!navigator.getGamepads ? 'Unsupported' : 'Press a button');
@@ -1403,6 +1696,7 @@ addEventListener('gamepadconnected', e => {
   gpActiveIndex = e.gamepad.index;
   gpPrevButtons = [];
   updateGpBadge(e.gamepad);
+  syncXboxVisuals();
   startGpLoop();
 });
 addEventListener('gamepaddisconnected', e => {
@@ -1417,6 +1711,44 @@ addEventListener('gamepaddisconnected', e => {
   if (!scanGamepads()) {
     stopGpLoop();
     updateGpBadge(null);
+  }
+  syncXboxVisuals();
+});
+
+function setFpv(next) {
+  if (next === fpvMode) return;
+  fpvMode = next;
+  document.body.classList.toggle('fpv', fpvMode);
+  if (fpvMode) {
+    if (stickPointerId !== null || heldPointers.size > 0) {
+      resetStick();
+      heldPointers.clear();
+      syncDrive(true);
+    }
+    readouts();
+    syncXboxVisuals();
+    try {
+      const p = document.documentElement.requestFullscreen?.();
+      if (p && typeof p.then === 'function') p.then(() => { fpvFull = true; }, () => {});
+    } catch {}
+  } else {
+    const wasFull = fpvFull;
+    fpvFull = false;
+    if (wasFull && document.fullscreenElement) {
+      try { document.exitFullscreen?.()?.catch?.(() => {}); } catch {}
+    }
+    onLayoutChange();
+    syncXboxVisuals();
+  }
+}
+
+$('fpv-enter').addEventListener('click', () => setFpv(true));
+$('fpv-exit').addEventListener('click', () => setFpv(false));
+$('fpv-xbox').addEventListener('click', () => { requestXboxPair(); });
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && fpvFull) {
+    fpvFull = false;
+    if (fpvMode) setFpv(false);
   }
 });
 

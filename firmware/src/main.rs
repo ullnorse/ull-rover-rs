@@ -11,8 +11,8 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::MCPWM0;
 use esp_hal::system::Cpu;
 use ull_esp_board_esp32_cam::{
-    Board, BoardError, CameraHandle, CameraParts, CaptureLosses, Led, ManagedCameraConfig,
-    PsramVaddrMode, SdPins, Wifi, controller,
+    Board, BoardError, CameraHandle, CameraParts, CaptureLosses, ImageTuning, Led,
+    ManagedCameraConfig, PsramVaddrMode, SdPins, Wifi, controller,
 };
 use ull_esp_platform::error::EspError;
 use ull_esp_platform::flash::Flash;
@@ -168,7 +168,7 @@ async fn run_app_core(spawner: Spawner, parts: AppParts) {
         &CAMERA,
         parts.camera,
         parts.flash_led,
-        ManagedCameraConfig::default(),
+        ManagedCameraConfig::default().with_image_tuning(ImageTuning::INDOOR),
     )
     .await
     {

@@ -9,7 +9,7 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use rover_drive::{DEFAULT_SLEW_TICK_MS, Drive, DriveTuning, SlewLimiter};
 use rover_link::{
     AdaptiveQuality, DRIVE_DEADMAN_MS, FrameInfo, FrameSize, Quality, Setting, Settings, Status,
-    XboxStatus,
+    XboxStatus, XboxTelemetry,
 };
 
 use crate::link::sleep_until;
@@ -223,6 +223,7 @@ impl Viewer<'_> {
             rssi: self.shared.signal.map(|middle| middle + walk as i8),
             settings: state.settings,
             xbox: XboxStatus::Unsupported,
+            xbox_telemetry: XboxTelemetry::default(),
         }
     }
 

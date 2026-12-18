@@ -258,6 +258,12 @@ mod tests {
             rssi: Some(-55),
             settings: crate::Settings::default(),
             xbox: crate::XboxStatus::Scanning,
+            xbox_telemetry: crate::XboxTelemetry {
+                speed_percent: 70,
+                estop: false,
+                throttle: -35,
+                turn: 80,
+            },
         };
         let status_pkt = status(st);
         let (_, ss) = FrameHeader::parse(&status_pkt).unwrap().unwrap();

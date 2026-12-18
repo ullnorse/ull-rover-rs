@@ -15,7 +15,7 @@ pub mod ws;
 
 pub use message::{
     ClientMessage, DRIVE_MAX, DecodeError, FrameInfo, FrameSize, STREAM_ABORTED, STREAM_VALID,
-    ServerMessage, Setting, Settings, Status, XboxStatus,
+    ServerMessage, Setting, Settings, Status, XboxStatus, XboxTelemetry,
 };
 pub use ull_esp_core::net::Recovery;
 pub use ull_esp_core::stream::{AdaptiveQuality, Gap, GapWatch, Moment, Quality, SendWindow};

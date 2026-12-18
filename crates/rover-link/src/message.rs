@@ -206,6 +206,20 @@ impl XboxStatus {
     }
 }
 
+/// Live Xbox BLE drive telemetry carried in bytes `8..=10` of
+/// [`ServerMessage::Status`] (`0x02`).
+#[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
+pub struct XboxTelemetry {
+    /// Active speed limit percentage (`0..=100`).
+    pub speed_percent: u8,
+    /// `true` while emergency stop (`B`) is active.
+    pub estop: bool,
+    /// Live forward/reverse throttle percentage (`-100..=100`).
+    pub throttle: i8,
+    /// Live left/right steering percentage (`-100..=100`).
+    pub turn: i8,
+}
+
 /// Sent on connect, after each change of settings, and every
 /// [`STATUS_INTERVAL_MS`](crate::STATUS_INTERVAL_MS).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -218,6 +232,8 @@ pub struct Status {
     pub settings: Settings,
     /// Direct Xbox BLE controller status (`Unsupported` when compiled out).
     pub xbox: XboxStatus,
+    /// Live Xbox BLE drive telemetry (speed limit, E-stop, throttle/turn).
+    pub xbox_telemetry: XboxTelemetry,
 }
 
 /// From the rover.
@@ -239,15 +255,19 @@ pub enum ServerMessage<'a> {
 }
 
 impl Status {
-    pub const LEN: usize = 8;
+    pub const LEN: usize = 11;
 
     /// Kind, RSSI (0 is unknown), fps (2 bytes), size, quality, toggle bits,
-    /// Xbox BLE status.
+    /// Xbox BLE status, speed/E-stop flags, throttle %, turn %.
     #[must_use]
     pub fn encode(self) -> [u8; Self::LEN] {
         let fps = self.capture_fps_x10.to_le_bytes();
         let set = self.settings;
         let toggles = u8::from(set.mirror) | u8::from(set.flip) << 1 | u8::from(set.flash) << 2;
+        let xbox_flags = (self.xbox_telemetry.speed_percent.min(100) & 0x7F)
+            | (u8::from(self.xbox_telemetry.estop) << 7);
+        let throttle = self.xbox_telemetry.throttle.clamp(-100, 100).to_le_bytes()[0];
+        let turn = self.xbox_telemetry.turn.clamp(-100, 100).to_le_bytes()[0];
         [
             STATUS,
             self.rssi.unwrap_or(0).to_le_bytes()[0],
@@ -257,6 +277,9 @@ impl Status {
             set.quality.get(),
             toggles,
             self.xbox.as_u8(),
+            xbox_flags,
+            throttle,
+            turn,
         ]
     }
 }
@@ -289,18 +312,49 @@ impl<'a> ServerMessage<'a> {
                     _ => Err(DecodeError::Invalid),
                 }
             }
-            [STATUS, rssi, f0, f1, size, quality, toggles, xbox, ..] => Ok(Self::Status(Status {
-                capture_fps_x10: u16::from_le_bytes([f0, f1]),
-                rssi: Some(i8::from_le_bytes([rssi])).filter(|&rssi| rssi != 0),
-                settings: Settings {
-                    size: FrameSize::from_wire(size).ok_or(DecodeError::Invalid)?,
-                    quality: Quality::new(quality).ok_or(DecodeError::Invalid)?,
-                    mirror: toggles & 1 != 0,
-                    flip: toggles & 2 != 0,
-                    flash: toggles & 4 != 0,
-                },
-                xbox: XboxStatus::from_u8(xbox),
-            })),
+            [
+                STATUS,
+                rssi,
+                f0,
+                f1,
+                size,
+                quality,
+                toggles,
+                xbox,
+                xbox_flags,
+                throttle,
+                turn,
+                ..,
+            ] => {
+                let speed_percent = xbox_flags & 0x7F;
+                let estop = (xbox_flags & 0x80) != 0;
+                let throttle = i8::from_le_bytes([throttle]);
+                let turn = i8::from_le_bytes([turn]);
+                if speed_percent > 100
+                    || !(-100..=100).contains(&throttle)
+                    || !(-100..=100).contains(&turn)
+                {
+                    return Err(DecodeError::Invalid);
+                }
+                Ok(Self::Status(Status {
+                    capture_fps_x10: u16::from_le_bytes([f0, f1]),
+                    rssi: Some(i8::from_le_bytes([rssi])).filter(|&rssi| rssi != 0),
+                    settings: Settings {
+                        size: FrameSize::from_wire(size).ok_or(DecodeError::Invalid)?,
+                        quality: Quality::new(quality).ok_or(DecodeError::Invalid)?,
+                        mirror: toggles & 1 != 0,
+                        flip: toggles & 2 != 0,
+                        flash: toggles & 4 != 0,
+                    },
+                    xbox: XboxStatus::from_u8(xbox),
+                    xbox_telemetry: XboxTelemetry {
+                        speed_percent,
+                        estop,
+                        throttle,
+                        turn,
+                    },
+                }))
+            }
             [PONG, _, _, _, ref rest @ ..] => {
                 let (token, device_us, _) = split_words(rest)?;
                 Ok(Self::Pong { token, device_us })
@@ -420,6 +474,12 @@ mod tests {
             flash: true,
         },
         xbox: XboxStatus::Connected,
+        xbox_telemetry: XboxTelemetry {
+            speed_percent: 60,
+            estop: true,
+            throttle: 45,
+            turn: -25,
+        },
     };
 
     /// The page reads and writes these offsets by hand, so the bytes are
@@ -442,7 +502,10 @@ mod tests {
             .encode_stream(),
             [4, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
-        assert_eq!(STATUS_SAMPLE.encode(), [2, 199, 253, 0, 4, 40, 0b101, 4]);
+        assert_eq!(
+            STATUS_SAMPLE.encode(),
+            [2, 199, 253, 0, 4, 40, 0b101, 4, 0x80 | 60, 45, (-25i8).to_le_bytes()[0]]
+        );
         assert_eq!(
             encode_pong(1, 2),
             [3, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
@@ -647,6 +710,33 @@ mod tests {
             assert_eq!(encoded[7], variant.as_u8());
             assert_eq!(ServerMessage::decode(&encoded), Ok(ServerMessage::Status(status)));
         }
+        for (idx, bad) in [
+            (8, 101),
+            (9, 101u8),
+            (9, (-101i8) as u8),
+            (10, 101u8),
+            (10, (-101i8) as u8),
+        ] {
+            let mut raw = STATUS_SAMPLE.encode();
+            raw[idx] = bad;
+            assert_eq!(ServerMessage::decode(&raw), Err(DecodeError::Invalid));
+        }
+        let mut raw_estop_max = STATUS_SAMPLE.encode();
+        raw_estop_max[8] = 0x80 | 100;
+        raw_estop_max[9] = 100;
+        raw_estop_max[10] = (-100i8) as u8;
+        assert_eq!(
+            ServerMessage::decode(&raw_estop_max),
+            Ok(ServerMessage::Status(Status {
+                xbox_telemetry: XboxTelemetry {
+                    speed_percent: 100,
+                    estop: true,
+                    throttle: 100,
+                    turn: -100,
+                },
+                ..STATUS_SAMPLE
+            }))
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ use rover_link::http::{self, PageHead, Request};
 use rover_link::ws;
 use rover_link::{
     AdaptiveQuality, CLIENT_SILENCE_MS, ClientMessage, FrameInfo, GapWatch, Moment, Recovery,
-    STATUS_INTERVAL_MS, SendWindow, Setting, Settings, Status, WINDOW, XboxStatus,
+    STATUS_INTERVAL_MS, SendWindow, Setting, Settings, Status, WINDOW, XboxStatus, XboxTelemetry,
 };
 use ull_esp_board_esp32_cam::controller::{
     CameraHandle, CameraSettings, DEFAULT_FRAME_BYTES, Frame, StreamFrame,
@@ -332,14 +332,14 @@ impl SessionState {
     }
 }
 
-fn current_xbox_status() -> XboxStatus {
+fn current_xbox_telemetry() -> (XboxStatus, XboxTelemetry) {
     #[cfg(feature = "xbox-ble")]
     {
-        crate::xbox::status()
+        crate::xbox::telemetry()
     }
     #[cfg(not(feature = "xbox-ble"))]
     {
-        XboxStatus::Unsupported
+        (XboxStatus::Unsupported, XboxTelemetry::default())
     }
 }
 
@@ -370,7 +370,7 @@ async fn maintain_tx(
     last_seen: Option<u32>,
     congested: bool,
     prev_heard: &mut Instant,
-    last_xbox: &mut Option<XboxStatus>,
+    last_hud: &mut Option<(XboxStatus, XboxTelemetry, bool)>,
 ) -> Result<Option<FrameGate>, WsIoError> {
     writer.reset_wake();
     if writer.is_closing() {
@@ -388,16 +388,19 @@ async fn maintain_tx(
     }
 
     let now = Instant::now();
-    let xbox_now = current_xbox_status();
-    let status_due = now >= state.borrow().status_at || *last_xbox != Some(xbox_now);
+    let (xbox_now, xbox_telemetry) = current_xbox_telemetry();
+    let cam_settings = camera.settings();
+    let hud_now = (xbox_now, xbox_telemetry, cam_settings.flash);
+    let status_due = now >= state.borrow().status_at || *last_hud != Some(hud_now);
     if status_due {
         state.borrow_mut().status_at = now + STATUS_INTERVAL;
-        *last_xbox = Some(xbox_now);
+        *last_hud = Some(hud_now);
         let pkt = ws::status(Status {
             capture_fps_x10: camera.fps_x10(),
             rssi: link.rssi_dbm(),
-            settings: link_settings(camera.settings()),
+            settings: link_settings(cam_settings),
             xbox: xbox_now,
+            xbox_telemetry,
         });
         writer.send_packet(&pkt).await?;
     }
@@ -545,7 +548,7 @@ async fn video(
         let mut ready: Option<Instant> = None;
         let mut prev_heard = writer.last_heard();
         let (mut congested, mut consecutive_aborts) = (false, 0u32);
-        let mut last_xbox: Option<XboxStatus> = None;
+        let mut last_hud: Option<(XboxStatus, XboxTelemetry, bool)> = None;
 
         loop {
             let Some(gate) = maintain_tx(
@@ -558,7 +561,7 @@ async fn video(
                 last_seen,
                 congested,
                 &mut prev_heard,
-                &mut last_xbox,
+                &mut last_hud,
             )
             .await?
             else {
@@ -638,7 +641,7 @@ async fn video(
                         last_seen,
                         congested,
                         &mut prev_heard,
-                        &mut last_xbox,
+                        &mut last_hud,
                     )
                     .await?
                     else {

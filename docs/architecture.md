@@ -45,8 +45,8 @@ also carries settings, clock samples and the drive commands.
 
 ## Protocol
 
-`GET /` returns the minified, gzip-compressed viewer page (`12,244 B` gzipped from
-`42,530 B` minified / `47,494 B` source; firmware omits the uncompressed `PAGE`
+`GET /` returns the minified, gzip-compressed viewer page (`14,819 B` gzipped from
+`53,767 B` minified / `59,674 B` source; firmware omits the uncompressed `PAGE`
 unless `rover-link/plain-page` is enabled and answers `406 Not Acceptable` if
 `Accept-Encoding` excludes `gzip`), and `GET /ws` upgrades to a WebSocket. An
 `Origin` other than the rover itself is refused. Each message is one binary
@@ -56,7 +56,7 @@ Receivers skip kinds they do not know.
 | Kind | Sent by | Bytes after the kind |
 |---|---|---|
 | `0x01` frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG |
-| `0x02` status | rover | RSSI `i8` dBm, captured fps × 10 `u16`, size, quality, toggles, xbox `u8` |
+| `0x02` status | rover | RSSI `i8` dBm, captured fps × 10 `u16`, size, quality, toggles, xbox `u8`, xbox flags `u8`, throttle `i8`, turn `i8` |
 | `0x03` pong | rover | `- - -`, token `u32`, device clock `u64` µs |
 | `0x04` stream frame | rover | `- - -`, sequence `u32`, captured `u64` µs, JPEG, 1-byte trailer (`0x00` valid, `0x01` aborted) |
 | `0x81` acknowledge | page | `- - -`, sequence `u32` |
@@ -87,7 +87,14 @@ Receivers skip kinds they do not know.
 - `xbox` (byte 7 of `0x02`): `0` unsupported (Web Gamepad API only), `1` idle
   (`Pair Xbox`), `2` scanning, `3` connecting, `4` connected (`Xbox · BLE`).
   Tapping the controller badge sends `0x85` over `/ws` to start or refresh a
-  30-second BLE scan.
+  30-second BLE scan. Bytes `8..=10` carry `XboxTelemetry`: byte 8 packs
+  `speed_percent` (`0..=100` in bits `0..=6`) and `estop` (`0x80`), byte 9
+  carries live `throttle` (`-100..=100`), and byte 10 carries live `turn`
+  (`-100..=100`). Under `xbox-ble`, `LB`/`RB` step speed (`Rumble::tick()`),
+  `X`/`Y` latch flash (`Rumble::tick()`), held `A` layers a momentary headlight
+  boost, and `B` triggers E-stop (`Rumble::thump()`). The page mirrors live
+  BLE telemetry on `#gp-badge`, the thumbstick puck, and the full-screen `FPV`
+  cockpit HUD.
 - `throttle` (forward) and `turn` (to the right) each run from `-1000` to
   `1000`; values outside that range are rejected. While a drive control is held
   the page sends `0x84` on change and every 120 ms, then `(0, 0)` at once when

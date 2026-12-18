@@ -3,7 +3,7 @@
 
 use core::cell::RefCell;
 use core::future::pending;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use bt_hci::param::{BdAddr, FilterDuplicates, LeAdvEventKind, LeAdvReportsIter};
 use embassy_executor::Spawner;
@@ -14,14 +14,14 @@ use embassy_sync::signal::Signal;
 use embassy_sync::watch::{DynReceiver, Watch};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::peripherals::BT;
-use rover_link::XboxStatus;
+use rover_link::{XboxStatus, XboxTelemetry};
 use trouble_host::prelude::*;
 use ull_esp_board_esp32_cam::controller::CameraHandle;
 use ull_esp_platform::ble::{BleConfig, BleConnector, CoexPreference, init_ble, set_coex_preference};
 use ull_xbox_ble::{
-    AdvMatcherCache, HID_PROTOCOL_MODE_UUID, HID_REPORT_UUID, HID_SERVICE_UUID,
-    PROTOCOL_MODE_REPORT, REPORT_REFERENCE_UUID, ReportReference, Rumble, XboxDriveMapper,
-    XboxReport,
+    AdvMatcherCache, DEFAULT_SPEED_PERCENT, HID_PROTOCOL_MODE_UUID, HID_REPORT_UUID,
+    HID_SERVICE_UUID, PROTOCOL_MODE_REPORT, REPORT_REFERENCE_UUID, ReportReference, Rumble,
+    XboxDriveMapper, XboxReport,
 };
 
 use crate::server::VIEWERS;
@@ -38,6 +38,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCONNECT_WAIT: Duration = Duration::from_millis(500);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(150);
+const HUD_THROTTLE: Duration = Duration::from_millis(80);
 const LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 const SCAN_INTERVAL: Duration = Duration::from_millis(160);
@@ -57,28 +58,97 @@ type BleController = ExternalController<BleConnector<'static>, HCI_SLOTS>;
 type BleResources =
     HostResources<BleController, DefaultPacketPool, MAX_CONNS, MAX_CHANNELS, MAX_ADV_SETS, MAX_BONDS>;
 
-static STATE: AtomicU8 = AtomicU8::new(XboxStatus::Idle.as_u8());
+const ZERO_TELEMETRY: XboxTelemetry = XboxTelemetry {
+    speed_percent: 0,
+    estop: false,
+    throttle: 0,
+    turn: 0,
+};
+
+const fn pack_telemetry(status: XboxStatus, t: XboxTelemetry) -> u32 {
+    let b0 = status.as_u8() as u32;
+    let speed = if t.speed_percent > 100 {
+        100
+    } else {
+        t.speed_percent
+    };
+    let b1 = ((speed & 0x7F) | ((t.estop as u8) << 7)) as u32;
+    let tb = if t.throttle < -100 {
+        -100
+    } else if t.throttle > 100 {
+        100
+    } else {
+        t.throttle
+    };
+    let rb = if t.turn < -100 {
+        -100
+    } else if t.turn > 100 {
+        100
+    } else {
+        t.turn
+    };
+    let b2 = tb.to_le_bytes()[0] as u32;
+    let b3 = rb.to_le_bytes()[0] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn unpack_telemetry(raw: u32) -> (XboxStatus, XboxTelemetry) {
+    let status = XboxStatus::from_u8((raw & 0xFF) as u8);
+    if status != XboxStatus::Connected {
+        return (status, ZERO_TELEMETRY);
+    }
+    let b1 = ((raw >> 8) & 0xFF) as u8;
+    let b2 = ((raw >> 16) & 0xFF) as u8;
+    let b3 = ((raw >> 24) & 0xFF) as u8;
+    (
+        status,
+        XboxTelemetry {
+            speed_percent: (b1 & 0x7F).min(100),
+            estop: (b1 & 0x80) != 0,
+            throttle: i8::from_le_bytes([b2]).clamp(-100, 100),
+            turn: i8::from_le_bytes([b3]).clamp(-100, 100),
+        },
+    )
+}
+
+static TELEMETRY: AtomicU32 =
+    AtomicU32::new(pack_telemetry(XboxStatus::Idle, ZERO_TELEMETRY));
 static STATUS_GEN: AtomicU32 = AtomicU32::new(0);
 static STATUS_WATCH: Watch<CriticalSectionRawMutex, u32, VIEWERS> = Watch::new();
 static SCAN_REQ: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Returns the current Xbox BLE controller status for WebSocket telemetry.
+/// Returns the current Xbox BLE controller status and live drive telemetry for
+/// WebSocket HUD updates.
 #[must_use]
-pub fn status() -> XboxStatus {
-    XboxStatus::from_u8(STATE.load(Ordering::Relaxed))
+pub fn telemetry() -> (XboxStatus, XboxTelemetry) {
+    unpack_telemetry(TELEMETRY.load(Ordering::Relaxed))
 }
 
-/// Subscribes a WebSocket viewer session to Xbox BLE status changes.
+/// Subscribes a WebSocket viewer session to Xbox BLE status and HUD updates.
 #[must_use]
 pub fn subscribe_status() -> Option<DynReceiver<'static, u32>> {
     STATUS_WATCH.dyn_receiver()
 }
 
+/// Wakes subscribed WebSocket viewers to push an updated [`Status`](rover_link::Status).
+pub fn notify_status() {
+    let generation = STATUS_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    STATUS_WATCH.sender().send(generation);
+}
+
 fn set_state(next: XboxStatus) {
-    let prev = STATE.swap(next.as_u8(), Ordering::Relaxed);
-    if prev != next.as_u8() {
-        let generation = STATUS_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        STATUS_WATCH.sender().send(generation);
+    let telem = if next == XboxStatus::Connected {
+        XboxTelemetry {
+            speed_percent: DEFAULT_SPEED_PERCENT,
+            ..ZERO_TELEMETRY
+        }
+    } else {
+        ZERO_TELEMETRY
+    };
+    let packed = pack_telemetry(next, telem);
+    let prev = TELEMETRY.swap(packed, Ordering::Relaxed);
+    if prev != packed {
+        notify_status();
     }
 }
 
@@ -726,6 +796,43 @@ async fn discover_hid_handles(
     })
 }
 
+struct MomentaryFlashGuard {
+    camera: &'static CameraHandle<VIEWERS>,
+    active: bool,
+    restore: bool,
+}
+
+impl Drop for MomentaryFlashGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.camera.set_flash(self.restore);
+            notify_status();
+        }
+    }
+}
+
+async fn send_rumble(
+    client: &GattClient<'_, BleController, DefaultPacketPool, 4>,
+    target: Option<(u16, bool)>,
+    rumble: Rumble,
+) {
+    let Some((handle, no_rsp)) = target else {
+        return;
+    };
+    let bytes = rumble.to_bytes();
+    if no_rsp {
+        if let Err(err) = client.write_handle_without_response(handle, &bytes).await {
+            log::debug!("xbox: rumble write skipped: {err:?}");
+        }
+    } else {
+        match with_timeout(Duration::from_millis(80), client.write_handle(handle, &bytes)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => log::debug!("xbox: rumble write skipped: {err:?}"),
+            Err(_) => log::debug!("xbox: rumble write timed out"),
+        }
+    }
+}
+
 async fn run_hid_session(
     client: &GattClient<'_, BleController, DefaultPacketPool, 4>,
     camera: &'static CameraHandle<VIEWERS>,
@@ -753,23 +860,23 @@ async fn run_hid_session(
         handles.subscribed
     );
 
-    if let Some((handle, no_rsp)) = handles.rumble {
-        let pulse = Rumble::pulse(40, 20, 15).to_bytes();
-        let res = if no_rsp {
-            client.write_handle_without_response(handle, &pulse).await
-        } else {
-            client.write_handle(handle, &pulse).await
-        };
-        if let Err(err) = res {
-            log::debug!("xbox: confirmation rumble skipped: {err:?}");
-        }
-    }
+    send_rumble(client, handles.rumble, Rumble::pulse(40, 20, 15)).await;
 
     let mut mapper = XboxDriveMapper::new();
     let mut last_drive = (0i16, 0i16);
     let mut estop = false;
+    let mut flash_guard = MomentaryFlashGuard {
+        camera,
+        active: false,
+        restore: false,
+    };
     let mut last_sent = Instant::now();
     let mut last_log = Instant::now();
+    let mut last_hud_telem = XboxTelemetry {
+        speed_percent: mapper.speed_percent(),
+        ..ZERO_TELEMETRY
+    };
+    let mut last_hud_notify = Instant::now();
 
     loop {
         let keepalive = async {
@@ -793,13 +900,39 @@ async fn run_hid_session(
                 let mapped = mapper.update(&report);
                 if mapped.speed_changed {
                     log::info!("xbox: speed limit {}%", mapped.speed_percent);
+                    send_rumble(client, handles.rumble, Rumble::tick()).await;
                 }
+
+                let mut flash_notified = false;
+                if mapped.flash_momentary && !flash_guard.active {
+                    flash_guard.restore = camera.settings().flash;
+                    flash_guard.active = true;
+                    if !flash_guard.restore {
+                        camera.set_flash(true);
+                        flash_notified = true;
+                    }
+                } else if !mapped.flash_momentary && flash_guard.active {
+                    flash_guard.active = false;
+                    camera.set_flash(flash_guard.restore);
+                    flash_notified = true;
+                }
+
                 if mapped.toggle_aux {
                     let next_flash = !camera.settings().flash;
                     camera.set_flash(next_flash);
+                    if flash_guard.active {
+                        flash_guard.restore = next_flash;
+                    }
                     log::info!("xbox: flash {}", if next_flash { "on" } else { "off" });
+                    send_rumble(client, handles.rumble, Rumble::tick()).await;
+                    flash_notified = true;
                 }
 
+                if mapped.estop_pressed {
+                    send_rumble(client, handles.rumble, Rumble::thump()).await;
+                }
+
+                let now = Instant::now();
                 if mapped.emergency_stop {
                     if !estop {
                         drive::estop(XBOX_DRIVER_ID, true);
@@ -807,34 +940,60 @@ async fn run_hid_session(
                     }
                     estop = true;
                     last_drive = (0, 0);
-                    last_sent = Instant::now();
-                    continue;
-                }
-
-                if estop {
-                    drive::estop(XBOX_DRIVER_ID, false);
-                    estop = false;
-                }
-
-                let next_drive = (mapped.throttle, mapped.turn);
-                let now = Instant::now();
-                let moving = next_drive != (0, 0);
-                if next_drive != last_drive
-                    || (moving && now.saturating_duration_since(last_sent) >= KEEPALIVE_INTERVAL)
-                {
-                    drive::set(XBOX_DRIVER_ID, next_drive.0, next_drive.1);
-                    last_drive = next_drive;
                     last_sent = now;
+                } else {
+                    if estop {
+                        drive::estop(XBOX_DRIVER_ID, false);
+                        estop = false;
+                    }
+
+                    let next_drive = (mapped.throttle, mapped.turn);
+                    let moving = next_drive != (0, 0);
+                    if next_drive != last_drive
+                        || (moving && now.saturating_duration_since(last_sent) >= KEEPALIVE_INTERVAL)
+                    {
+                        drive::set(XBOX_DRIVER_ID, next_drive.0, next_drive.1);
+                        last_drive = next_drive;
+                        last_sent = now;
+                    }
+
+                    if moving && now.saturating_duration_since(last_log) >= LOG_INTERVAL {
+                        log::debug!(
+                            "xbox: throttle {}, turn {}, speed {}%",
+                            next_drive.0,
+                            next_drive.1,
+                            mapped.speed_percent,
+                        );
+                        last_log = now;
+                    }
                 }
 
-                if moving && now.saturating_duration_since(last_log) >= LOG_INTERVAL {
-                    log::debug!(
-                        "xbox: throttle {}, turn {}, speed {}%",
-                        next_drive.0,
-                        next_drive.1,
-                        mapped.speed_percent,
-                    );
-                    last_log = now;
+                let current_telem = XboxTelemetry {
+                    speed_percent: mapped.speed_percent,
+                    estop,
+                    throttle: (i32::from(last_drive.0) / 10).clamp(-100, 100) as i8,
+                    turn: (i32::from(last_drive.1) / 10).clamp(-100, 100) as i8,
+                };
+                TELEMETRY.store(
+                    pack_telemetry(XboxStatus::Connected, current_telem),
+                    Ordering::Relaxed,
+                );
+
+                let returned_to_zero = (last_hud_telem.throttle != 0 || last_hud_telem.turn != 0)
+                    && current_telem.throttle == 0
+                    && current_telem.turn == 0;
+                let vec_changed = current_telem.throttle.abs_diff(last_hud_telem.throttle) >= 2
+                    || current_telem.turn.abs_diff(last_hud_telem.turn) >= 2;
+                let immediate_telem = current_telem.speed_percent != last_hud_telem.speed_percent
+                    || current_telem.estop != last_hud_telem.estop
+                    || returned_to_zero;
+                let throttled_telem =
+                    vec_changed && now.saturating_duration_since(last_hud_notify) >= HUD_THROTTLE;
+
+                if flash_notified || immediate_telem || throttled_telem {
+                    notify_status();
+                    last_hud_telem = current_telem;
+                    last_hud_notify = now;
                 }
             }
             Either::First(Either::Second(())) => {
