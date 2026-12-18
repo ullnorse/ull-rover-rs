@@ -11,8 +11,6 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, Either3, Either4, select, select3, select4};
 use embassy_net::tcp::TcpSocket;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Deque;
 use rover_link::http::{self, PageHead, Request};
@@ -320,8 +318,8 @@ async fn video(
     let mut session = WsSession::<WORKERS>::new(socket, index, &TURNS, link, config);
     let (session_link, mut reader, mut writer) = session.split();
     reader.seed_bytes(trailing);
+    let control = reader.control();
     let state = RefCell::new(SessionState::new(Instant::now(), camera.finished()));
-    let wake_tx: Signal<NoopRawMutex, ()> = Signal::new();
 
     let rx_loop = async {
         reader
@@ -338,7 +336,7 @@ async fn video(
                             }
                             let _ = s.pongs.push_back((token, now.as_micros()));
                             s.window.open();
-                            wake_tx.signal(());
+                            control.wake_tx();
                         }
                         Some(ClientMessage::Ack { seq }) => {
                             let mut s = state.borrow_mut();
@@ -356,14 +354,14 @@ async fn video(
                                     s.gap_logged = Some(now);
                                     log::warn!("viewer {index}: {gap}");
                                 }
-                                wake_tx.signal(());
+                                control.wake_tx();
                             }
                         }
                         Some(ClientMessage::Set(setting)) => {
                             log::info!("viewer {index}: {setting:?}");
                             apply_setting(camera, setting);
                             state.borrow_mut().status_at = now;
-                            wake_tx.signal(());
+                            control.wake_tx();
                         }
                         Some(ClientMessage::Drive { throttle, turn }) => {
                             crate::drive::set(index, throttle, turn);
@@ -384,7 +382,6 @@ async fn video(
 
         loop {
             writer.reset_wake();
-            wake_tx.reset();
             if writer.is_closing() {
                 crate::drive::release(index);
             }
@@ -480,19 +477,13 @@ async fn video(
             };
 
             let event = if queued == 0 {
-                match select3(
-                    select(writer.wait_wake(), wake_tx.wait()),
-                    Timer::at(wake),
-                    next_frame,
-                )
-                .await
-                {
-                    Either3::First(_) | Either3::Second(()) => WakeEvent::Wake,
+                match select3(control.wait_wake(), Timer::at(wake), next_frame).await {
+                    Either3::First(()) | Either3::Second(()) => WakeEvent::Wake,
                     Either3::Third(out) => WakeEvent::Frame(out),
                 }
             } else {
                 match select4(
-                    wake_tx.wait(),
+                    control.wait_wake(),
                     Timer::at(wake),
                     writer.wait_drained(0),
                     next_frame,
