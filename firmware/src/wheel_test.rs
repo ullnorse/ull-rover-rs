@@ -7,13 +7,13 @@
 use embassy_executor::Spawner;
 use embassy_time::Timer;
 use rover_drive::Drive;
-use ull_esp_platform::runtime;
+use ull_esp_platform::{mcpwm, restart, runtime};
 
 use crate::motors::Motors;
 
 mod motors;
 
-esp_bootloader_esp_idf::esp_app_desc!();
+ull_esp_platform::firmware_app_desc!();
 
 /// 60 %: enough to start the gear motors, below full speed.
 const SPEED: i16 = 600;
@@ -24,6 +24,7 @@ async fn main(spawner: Spawner) {
 }
 
 async fn run(_spawner: Spawner) -> Result<(), &'static str> {
+    restart::set_emergency_shutdown(mcpwm::force_mcpwm0_outputs_low);
     let peripherals = esp_hal::init(runtime::max_clock_config());
     runtime::init_default_heap();
     runtime::start(peripherals.TIMG0);

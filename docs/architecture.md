@@ -12,15 +12,15 @@ The video worked but stopped now and then for 1 to 3 s; see
 
 | Repository | Owns |
 |---|---|
-| [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs) | device drivers: camera sensor, motor driver |
-| [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs) | ESP32 platform and board: capture, Wi-Fi, PSRAM, pins of the ESP32-CAM |
-| this one | the application |
+| [`ull-drivers-rs`](https://github.com/ullnorse/ull-drivers-rs) | device drivers: `ull-ov2640` / `ull-ov3660` camera sensors, `ull-l298n` H-bridge motor driver |
+| [`ull-esp-rs`](https://github.com/ullnorse/ull-esp-rs) | `ull-esp-core` (host-testable HTTP/1.1 negotiation, RFC 6455 WebSocket codec, `SendWindow`, `AdaptiveQuality`, `GapWatch`, `Recovery`, `AcceptSlots`, DHCP/setup), `ull-esp-platform` (dual-core runtime, `SystemHealth`, `DualPwm` + `force_mcpwm0_outputs_low`, `RWDT` hardware watchdog, SoftAP/Station `WifiLink`, tiered `SocketPoolConfig`, `TcpAcceptPool`, `TurnScheduler`, `TrackedWriter`, `SeatPool`, `WsSession`), and `ull-esp-board-esp32-cam` (AI-Thinker ESP32-CAM pin map, `Evenodd` coherent PSRAM, managed cross-core `CameraHandle`) |
+| this one | the rover application: viewer UI, rover wire messages, differential steering, and thin ESP32-CAM motor/server glue |
 
 | Crate here | Job |
 |---|---|
-| `crates/rover-link` | page, messages, send window, AIMD adaptive JPEG quality, WebSocket and HTTP parsing; no I/O, no allocation |
-| `crates/rover-drive` | steering math |
-| `firmware` | the application on the ESP32: `ull-rover`, camera and driving, and `wheel-test`, the motors alone |
+| `crates/rover-link` | rover HTML/JS viewer (`PAGE` / `PAGE_GZIP`), binary wire messages (`0x01..0x04`, `0x81..0x84`), and thin HTTP/WebSocket wrappers over `ull-esp-core`; no I/O, no allocation |
+| `crates/rover-drive` | differential steering math (`Drive::mix`) |
+| `firmware` | thin ESP32-CAM application: `ull-rover` (camera, Wi-Fi, HTTP/WebSocket handler, and driving) and `wheel-test` (standalone motor direction test) |
 | `tools/rover-mock` | the same server on a PC |
 
 ## Data flow
@@ -106,44 +106,53 @@ lights up.
 
 ## Firmware
 
+Generic camera management, capability-aware heap tracking, ascending-slot TCP
+listener coordination, fair TX turn scheduling, tail-loss probing, and RFC 6455
+WebSocket session drivers live in `ull-esp-platform` and
+`ull-esp-board-esp32-cam`. `firmware/src` contains only the rover-specific glue:
+
 | File in `firmware/src` | Core | Job |
 |---|---|---|
-| `main.rs` | Core 0 + Core 1 | dual-core start-up, coherent PSRAM bring-up and the 5 s log |
-| `camera.rs` | Core 1 (`AppCpu`) | `I2S0` DMA capture, SCCB sensor control and zero-copy frame relay |
-| `drive.rs` | Core 1 (`AppCpu`) | motor task and its 500 ms deadman timer |
-| `motors.rs` | Core 1 (`AppCpu`) | two `ull-l298n` channels on `MCPWM0` |
-| `network.rs` | Core 0 (`ProCpu`) | the rover's SoftAP network, or the home network (`esp-radio` + `smoltcp`) |
-| `server.rs` | Core 0 (`ProCpu`) | page, video and drive commands, one task per connection |
-| `listen.rs` | Core 0 (`ProCpu`) | several sockets on port 80 |
-| `turns.rs` | Core 0 (`ProCpu`) | which connection may use the radio next |
-| `heap.rs` | shared | free internal heap, now and at its lowest |
+| `main.rs` | Core 0 + Core 1 | emergency `MCPWM0` shutdown hook, dual-core `Evenodd` PSRAM boot, SoftAP / `home-wifi` (`into_station_or_setup` portal fallback), `RWDT` hardware watchdog, and 5 s `SystemHealth` log |
+| `motors.rs` | Core 1 (`AppCpu`) | two `ull-l298n` channels on `MCPWM0` via `ull_esp_platform::mcpwm::DualPwm` (`GPIO14`/`15` left, `GPIO13`/`12` right) |
+| `drive.rs` | Core 1 (`AppCpu`) | single-driver arbitration, `(0, 0)` stop override, disconnect / zero-client `stop_all()`, 500 ms deadman timer, and `drive::PULSE` |
+| `server.rs` | Core 0 (`ProCpu`) | thin rover HTTP/WebSocket handler over `TcpAcceptPool`, `TurnScheduler`, `SeatPool`, `WsSession`, and `CameraHandle<2>` |
+| `wheel_test.rs` | Core 0 (`ProCpu`) | standalone single-core wheel direction test binary |
 
-### Dual-core split and coherent PSRAM
+### Dual-core split, coherent PSRAM, and `RWDT` watchdog
 
 `ull-rover` splits work across both Xtensa LX6 cores of the classic ESP32:
 
 - **Core 0 (`ProCpu`)** runs `esp-radio` Wi-Fi (driver tasks, timers and MAC
   interrupts are pinned to `ProCpu`), the `embassy-net` / `smoltcp` TCP/IP stack
-  and DHCP server, `announce`, and all six HTTP/WebSocket worker tasks.
-- **Core 1 (`AppCpu`)** runs `drive::start` / `drive::task` (`MCPWM0` on
-  GPIO14/15/13/12, driven low right at boot), `camera::start` / `camera::task`
-  and its two zero-copy frame-relay tasks, the `I2S0` camera DMA interrupt
-  handler (bound to `AppCpu` on initialization), and the 5-second `report`
-  serial telemetry log.
+  and DHCP server, the `RWDT` hardware watchdog task, `announce`, and all six
+  HTTP/WebSocket worker tasks.
+- **Core 1 (`AppCpu`)** runs `watchdog::spawn_core_heartbeat` (`CORE1_PULSE`),
+  `drive::start` / `drive::task` (`MCPWM0` on GPIO14/15/13/12, driven low right
+  at boot), `ull_esp_board_esp32_cam::controller::start` (`CameraHandle<2>`,
+  two cancellation-safe frame-relay tasks, and the `I2S0` camera DMA interrupt
+  handler bound to `AppCpu`), and the 5-second `report` serial telemetry log.
 
-At boot `ull_esp_platform::runtime::start_second_core_with_setup` starts
-`AppCpu` with its cache enabled and holds it unstalled in internal IRAM while
-`ProCpu` configures `SPI0`/`SPI1` and maps all 4 MiB of PSRAM in
+At boot `restart::set_emergency_shutdown(mcpwm::force_mcpwm0_outputs_low)` is
+registered first so any panic or software/watchdog reboot immediately forces all
+four `MCPWM0` generator outputs low in hardware before logging or resetting.
+`ull_esp_platform::runtime::start_second_core_with_setup` starts `AppCpu` with
+its cache enabled and holds it unstalled in internal IRAM while `ProCpu`
+configures `SPI0`/`SPI1` and maps all 4 MiB of PSRAM in
 `PsramVaddrMode::Evenodd`. `Evenodd` stripes even 32-byte cache lines through
 `ProCpu`'s cache and odd lines through `AppCpu`'s cache across the entire 4 MiB
 external window, giving hardware cache coherence between Core 1's `I2S0` ISR
 writes and Core 0's `TcpSocket` reads with zero manual cache flushes — while
-splitting PSRAM cache pressure evenly across both caches even though all 1.98 MB
-of PSRAM buffers sit in the lower 2 MiB (where `LowHigh` would route every line
-through `ProCpu`'s cache alone). Because both cores and PSRAM are active,
-`esp-hal` arms its `TIMG1` stage-0 level-4 watchdog workaround for ESP32 v3.0 /
-v3.1 errata WDT-3.15, so `TIMG1` (`board.watchdog`) is left untouched by the
-application. `wheel-test` stays single-core without Wi-Fi or PSRAM.
+splitting PSRAM cache pressure evenly across both caches.
+
+Because both cores and PSRAM are active, `esp-hal` reserves `TIMG1` MWDT Stage 0
+(Level-4 ISR) for the ESP32 v3.0 / v3.1 WDT-3.15 cache-livelock workaround.
+`board.watchdog.start(spawner, PULSES)` detects that `TIMG1` is already enabled,
+leaves `TIMG1` untouched, and automatically arms the hardware RTC watchdog
+(`RWDT`, 10 s `ResetSystem`). The watchdog feeds `RWDT` every second only while
+all registered task pulses stay fresh (`&wifi::PULSE`, `&wifi::DHCP_PULSE` in
+SoftAP mode, `&controller::PULSE`, `&drive::PULSE`, and `&CORE1_PULSE`).
+`wheel-test` stays single-core without Wi-Fi or PSRAM.
 
 The camera interrupt on Core 1 stages unpacked DMA bytes in a 512-byte internal
 SRAM buffer and burst-copies them into one of three frame buffers in coherent
@@ -151,49 +160,51 @@ SRAM buffer and burst-copies them into one of three frame buffers in coherent
 `Release`/`Acquire` atomics while keeping the slot pinned whenever a reader
 holds it:
 
-- **Single caught-up viewer (`0x04` cut-through):** when `viewers == 1` and the
-  viewer's link is healthy (`tx.send_queue() <= 6 KiB`, no send stall or
-  congestion backoff), Core 0 acquires a pinned `StreamFrame<'static>` as soon
-  as `>= 4 KiB` of JPEG bytes have landed in PSRAM (waking every `>= 4 KiB` and
-  on `EOI` or abort) and streams `4..=16 KiB` RFC 6455 fragments onto TCP while
-  Core 1's `I2S0` DMA is still clocking out the rest of the frame. If capture
-  already completed before the first fragment is written, `server.rs` sends an
-  unfragmented `0x01` frame directly.
-- **Automatic `0x01` fallback:** when a second viewer joins (`viewers >= 2`) or
-  when the link is congested or stalled, viewers take completed `Frame<'static>`
-  buffers and send unfragmented `0x01` frames. If a second viewer joins while
-  Viewer 0 is mid-`0x04` frame, Viewer 0 finishes its in-flight `0x04` message
-  cleanly and both viewers switch to `0x01` on the next frame; when the second
-  viewer leaves, Viewer 0 resumes `0x04` automatically.
+- **Single caught-up viewer (`0x04` cut-through):** when `SEATS.active_count() == 1`
+  and the viewer's link is healthy (`queued <= 6 KiB`, no send stall or
+  congestion backoff), Core 0 acquires a pinned `StreamFrame<'static>` via
+  `CameraHandle::stream_frame` as soon as `>= 4 KiB` of JPEG bytes have landed
+  in PSRAM and streams `4..=16 KiB` RFC 6455 fragments onto TCP via
+  `WsWriter::send_cut_through_stream` while Core 1's `I2S0` DMA is still
+  clocking out the rest of the frame.
+- **Automatic `0x01` fallback:** when a second viewer joins (`SEATS.active_count() >= 2`)
+  or when the link is congested or stalled, viewers take completed
+  `Frame<'static>` buffers via `CameraHandle::frame` and send unfragmented
+  `0x01` frames via `WsWriter::send_unfragmented_frame`, dropping the `Frame`
+  before the pipelined TCP drain wait so the PSRAM capture slot returns
+  immediately.
 - **Strict RFC 6455 non-interleaving & clean abort:** once `FIN=0,
-  opcode=Binary` is written on a socket, `tx_loop` defers `Status`, `Pong`, and
-  control replies until `FIN=1, opcode=Continue` has been written. If the camera
-  aborts mid-frame (truncation, overflow, DMA overrun, or sensor stop/timeout)
-  while the socket is still writable, `tx_loop` closes the open message with
-  `[0x80, 0x01, 0x01]` (`FIN=1, Continue`, `0x01` abort trailer) and releases
-  the `SendWindow` slot so the WebSocket stays healthy for the next frame.
-  `AdaptiveQuality` measures actual socket write/drain time without counting
-  time spent waiting on the camera sensor.
+  opcode=Binary` is written on a socket, `WsWriter` defers `Status`, `Pong`, and
+  control replies until `FIN=1, opcode=Continue` has been written. If capture
+  aborts mid-frame while the socket is still writable, `WsWriter` closes the
+  open message with `[0x80, 0x01, 0x01]` (`FIN=1, Continue`, `0x01` abort
+  trailer) and `server.rs` releases the `SendWindow` slot and reports heavy or
+  congested aborts to `CameraHandle::observe_delivery`.
 
-Once a connection upgrades to `/ws`, `server.rs` splits the `TcpSocket` into a
-reader and a writer running concurrently inside the worker task:
+Once a connection upgrades to `/ws`, `WsSession::split` splits the `TcpSocket`
+into concurrent `WsReader` and `WsWriter` futures driven by `drive_session`:
 
-- **`rx_loop`** unmasks incoming WebSocket frames in place and immediately runs
-  `drive::set`, `window.ack`, and `camera.set`, timestamps pings on arrival, and
-  hands control replies (`Pong`, WebSocket ping/close replies, and settings
-  status triggers) to `tx_loop` through a task-local signal so drive and stop
-  commands never wait behind an outbound JPEG drain.
+- **`rx_loop`** unmasks incoming WebSocket frames in place, immediately executes
+  `drive::set`, `window.ack`, and `CameraHandle` setting updates, timestamps
+  rover pings on arrival, and signals `WsWriter` without waiting behind an
+  outbound JPEG drain.
 - **`tx_loop`** is the sole writer on the socket so control replies never
-  interleave inside a JPEG frame. Buffer drains wake directly on `smoltcp`'s
-  `tx_waker` (`TcpWriter::flush`) raced against the next 100 ms recovery probe
-  and the 5 s stall deadline, with no polling timers.
+  interleave inside a JPEG frame. Buffer drains wake reactively on `smoltcp`'s
+  `tx_waker` (`TrackedWriter::wait_drained`) raced against the next 100 ms
+  recovery probe and the 5 s stall deadline.
+- **`drive_session`** races both loops against `WifiLink::wait_disconnect_to_zero()`
+  so when the last SoftAP station leaves (or the station link drops), active
+  sessions and half-open handshakes abort immediately (`abort_reset`) and
+  `drive::stop_all()` halts the motors without waiting for silence timeouts.
+  Unused browser preconnects that hit `RequestError::Timeout` on `REQUEST_WAIT`
+  also go straight to `abort_reset`, skipping the 4 s `finish_close` linger.
 
-`turns.rs` likewise wakes waiting video tasks via an `embassy_sync::watch::Watch`
-as soon as a peer's `Sending` or `Waiting` guard drops. `listen.rs` hands
+`TurnScheduler` wakes waiting video tasks via an `embassy_sync::watch::Watch`
+as soon as a peer's `Sending` or `Waiting` guard drops. `TcpAcceptPool` hands
 incoming connections to the lowest-numbered idle worker first so active viewers
-normally take the internal-SRAM sockets (`0..2`) before the PSRAM overflow
-sockets (`2..6`); `/ws` also works seamlessly on `2..6` during concurrent page
-loads or browser preconnects.
+normally take the internal-SRAM primary sockets (`0..2`) before the PSRAM
+overflow sockets (`2..6`); `/ws` also works seamlessly on `2..6` during
+concurrent page loads or browser preconnects.
 
 ### Limits
 
@@ -219,9 +230,9 @@ If the radio link fails for a moment, everything on the way is lost, nothing
 follows it, and so nobody reports the hole. The video then stays away for the
 timeout, not for the length of the failure.
 
-After 100 ms in which the phone confirms nothing, and again every 100 ms, the
-server therefore sends three small segments of new data. The first ones to
-arrive make the phone report the hole. Inside a frame they are its next three
+After 100 ms in which the phone confirms nothing, and again every 100 ms,
+`TrackedWriter` therefore sends three small segments of new data. The first ones
+to arrive make the phone report the hole. Inside a frame they are its next three
 bytes, between messages empty WebSocket pongs. 512 bytes of the send buffer are
 kept free for them.
 
@@ -260,49 +271,59 @@ stuck on a frame.
 
 ### Camera
 
-Viewers post settings; the camera task applies them, so a slow sensor bus holds
-up nobody. All viewers share the settings. If the sensor refuses one, the task
-takes it back, and it restarts the sensor after three seconds without a frame.
+Viewers post settings to `CameraHandle<2>`; the managed camera driver task in
+`ull-esp-board-esp32-cam::controller` applies them on Core 1, so a slow sensor
+bus holds up nobody. All viewers share the settings. Unsupported sizes roll back
+automatically, transient live `set_quality` SCCB errors are logged without
+power-cycling `PWDN`, and the driver restarts the sensor after three consecutive
+seconds without a frame while beating `controller::PULSE`.
 
-While viewers are connected, `rover_link::AdaptiveQuality` adjusts an internal
-`effective` JPEG quantization scale above the user's chosen `target` (default
-`12`) up to `36` (`40` if `target > 36`) using AIMD feedback from `server.rs`
-(`skipped > 0`, `drain_ms > 50`, or `stuck_ms >= 80` steps `+6` with a `250 ms`
-cooldown; `1500 ms` of continuous clean delivery with `skipped == 0`,
+While viewers are connected, `ull_esp_core::stream::AdaptiveQuality` adjusts an
+internal `effective` JPEG quantization scale above the user's chosen `target`
+(default `12`) up to `36` (`40` if `target > 36`) using AIMD feedback from
+`server.rs` (`skipped > 0`, `drain_ms > 50`, or `stuck_ms >= 80` steps `+6` with
+a `250 ms` cooldown; `1500 ms` of continuous clean delivery with `skipped == 0`,
 `drain_ms < 25`, and `stuck_ms == 0` recovers `-2` back toward `target`). The
-camera task writes `effective` live via a single SCCB register write
-(`0x4407` on OV3660) without stopping capture or dropping frames, while
+camera task writes `effective` live via SCCB without stopping capture, while
 `Status.settings.quality` keeps reporting `target` so the browser's Compression
-slider never jumps under the user's thumb. Moving the slider resets both
-`target` and `effective` immediately, and when the last viewer disconnects
-`effective` resets to `target` so the next viewer starts crisp.
+slider never jumps. Moving the slider resets both `target` and `effective`
+immediately, and when the last viewer seat drops, `SeatPool::try_take_on_empty`
+calls `CameraHandle::reset_adaptation` so the next viewer starts crisp.
 
-The OV3660's picture arrives mirrored and upside down on this board, so the task
-inverts both settings for that sensor. The page's Mirror and Flip start from an
-upright picture.
+With `ManagedCameraConfig { correct_ov3660_orientation: true, .. }`, vertical
+flip is inverted automatically when an `OV3660` is probed so the page's Mirror
+and Flip controls start from an upright image on both `OV2640` and `OV3660`
+modules.
 
 ### Driving and deadman safety
 
-`drive::start` configures `MCPWM0` at 2 kHz on GPIO14/15 (left forward/reverse)
-and GPIO13/12 (right forward/reverse) right after board start-up, with all four
+`drive::start` configures `MCPWM0` at 2 kHz (`period = 999`, 1000 steps) via
+`ull_esp_platform::mcpwm::DualPwm` on GPIO14/15 (left forward/reverse) and
+GPIO13/12 (right forward/reverse) right after board start-up, with all four
 outputs low (`Drive::STOP`) before the camera starts, so none of the shared SD
 pins floats. The motor task keeps `Motors` (and with it the MCPWM timer clock)
-alive for the lifetime of the program.
+alive for the lifetime of the program and beats `drive::PULSE` at least every
+4 s.
 
 `rover_drive::Drive::mix(throttle, turn)` turns forward throttle and right turn
 into left and right wheel speeds, scaling both down together if a side would
 exceed full scale (`1000`).
 
-Safety rules in `drive.rs`:
+Safety layers:
 
+- **Hardware emergency cutoff**: `force_mcpwm0_outputs_low` is registered with
+  `restart::set_emergency_shutdown` at boot, forcing `PWM0_0A/B` and `PWM0_1A/B`
+  continuously low in hardware at the start of any panic or watchdog/software
+  reboot.
 - **Deadman timeout (500 ms)**: the page repeats a held command every 120 ms. If
   no fresh `0x84` arrives within 500 ms while the wheels are turning, the motor
   task stops them and logs one warning.
 - **Single active driver**: while one viewer is driving, non-zero commands from
   another viewer are ignored so two browsers cannot fight over the H-bridge. Any
   viewer sending `(0, 0)` stops the motors at once.
-- **Disconnect stop**: when a viewer's WebSocket ends, `server.rs` releases that
-  viewer; if it was driving, the motors stop at once.
+- **Disconnect and zero-client stop**: when a viewer's WebSocket closes or fails
+  `server.rs` calls `drive::release(viewer)`, and when the SoftAP client count
+  drops to zero `server.rs` calls `drive::stop_all()` immediately.
 - **Quiet log**: only transitions (start, stop, deadman timeout, driver
   disconnect) are logged, never the 120 ms heartbeats.
 
@@ -321,57 +342,44 @@ The aim is that the phone keeps mobile data for everything else and shows no
 sign-in page. An iPhone 13 kept its 5G connection while it showed the video.
 
 `ull-esp-platform` starts `esp-radio` directly in SoftAP mode via
-`ControllerConfig::with_initial_config` (avoiding a station-first boot and mode
-restart), sets `dtim_period = 1` (halving phone Wi-Fi power-save wakeup spikes
-from 204.8 ms to 102.4 ms), locks 2.4 GHz bandwidth to `20 MHz` (`HT20` for
-+3 dB SNR margin and fewer adjacent-channel collisions), and caps transmit power
+`ControllerConfig::with_initial_config`, sets `dtim_period = 1`, locks 2.4 GHz
+bandwidth to `20 MHz` (`HT20`), disables SoftAP PMF, sets SoftAP station
+inactivity eviction to `10 s` (`AP_INACTIVE_TIME_SECS`), and caps transmit power
 via compile-time `ROVER_WIFI_TX_POWER_QDBM` (`8..=80` in 0.25 dBm steps, default
-`68` = 17.00 dBm, applied in both SoftAP and `home-wifi` station modes).
+`68` = 17.00 dBm, applied in both SoftAP and `home-wifi` station modes). Under
+`--features home-wifi`, `Wifi::into_station_or_setup` loads saved or built-in
+credentials and spawns the 5-minute Wi-Fi fallback monitor, or falls back to the
+`ull-setup-xxxx` captive portal instead of panicking when no credentials exist.
 
-In SoftAP mode `network::signal()` queries `esp_wifi_ap_get_sta_list`
-(`ull_esp_platform::wifi::access_point_rssi_dbm`) and reports the weakest
-associated phone's non-zero RSSI in dBm so the page lights up its live `signal`
-readout whenever a client is joined. With `home-wifi` it reports the home
-network's signal at the rover. `ESP_RADIO_CONFIG_WIFI_MTU` is set to `1514` so
-the Ethernet-medium stack carries full 1500-byte IP packets (1460-byte TCP MSS).
+In `.cargo/config.toml`, `ESP_RADIO_CONFIG_WIFI_MTU = "1514"` enables full
+1500-byte IP packets (1460-byte TCP MSS), and
+`ESP_RADIO_CONFIG_WIFI_TX_RETRY = "false"` disables `esp-radio 1.0.0-rc.0`'s
+radio-layer TX retry queue (preventing its Core 0 `ESP_ERR_NO_MEM` livelock
+while freeing ~1.5 KiB of internal SRAM; TCP retransmits dropped segments
+cleanly). `WifiLink::rssi_dbm()` reports the weakest associated phone's RSSI in
+SoftAP mode or the router's RSSI in `home-wifi` station mode.
 
 ### Memory
 
 From the linked dual-core image (`opt-level = 2`, with `rover-link`, `smoltcp`,
 and `ull-esp-platform` at `opt-level = 3`, `-Z stack-protector=strong`):
 
-| Internal RAM | Bytes |
-|---|---|
-| Code that must run from RAM (`.rwtext*`, excluding 1,024 B `.vectors`) | 72,792 |
-| Static data without the ring, primary TX buffer and heap | 54,508 |
-| Camera DMA ring | 32,832 |
-| Worker 0 primary TCP TX buffer (`.bss`) | 24,576 |
-| Heap, two regions (64 KiB `.bss` + 96 KiB reclaimed `dram2`) | 163,840 |
-| Core 0 main stack (`.stack`) | 19,152 |
-| Core 1 (`AppCpu`) main stack (allocated once from internal heap) | 8,192 |
-
-Workers `0` and `1` (matching the 2-viewer limit) keep `24 KiB` TX and `2 KiB`
-RX buffers in internal SRAM so JPEG copies and TCP checksums/retransmits avoid
-external SPI PSRAM wait states: worker `0`'s `24 KiB` TX buffer sits in `.bss`,
-while worker `0`'s `2 KiB` RX buffer and worker `1`'s `24 KiB` TX + `2 KiB` RX
-buffers (`28 KiB` total), together with Core 1's `8 KiB` stack, come from the
-internal heap at start-up.
-
-The rest of the internal heap is for Wi-Fi. By `esp-radio`'s defaults that is
-10 fixed receive buffers and up to 32 receive and 32 send buffers of about
-1.6 KB each, plus the driver's own state and task stacks. After the `8 KiB`
-Core 1 stack and `28 KiB` primary socket allocations, about `74 KiB` of internal
-heap remain free when idle on hardware (`121 KiB` in `jumperwire hil`). Core 0's
-observed main-stack peak is `4,840 B` in `jumperwire hil` (~4.0× headroom
-inside the `19,152 B` `.stack`), and Core 1's observed stack peak is `1,964 B`
-(> 4.1× headroom inside its `8,192 B` stack). `observe()` samples
-`heap::free_internal()` at most once every 250 ms per viewer so heap walks do
-not contend with Core 1 or mask local interrupts on every TCP wakeup.
-
-All 4 MiB of coherent `Evenodd` PSRAM are available (`2,104 KiB` free after
-start-up): PSRAM holds the three camera frame buffers (1.9 MB), the 2 KB HTTP
-request scratch buffers, and the four overflow sockets' buffers (`32 KiB` TX +
-`2 KiB` RX each).
+- Workers `0` and `1` (matching the 2-viewer limit) sit in the primary internal
+  SRAM tier of `SocketPoolConfig` (`24 KiB` TX + `2 KiB` RX each, allocated via
+  `ull_esp_platform::heap::internal_buffer` from the `64 KiB` `.bss` + `96 KiB`
+  reclaimed `dram2` internal heap) so JPEG copies and TCP checksums/retransmits
+  avoid external SPI PSRAM wait states, while WebSocket session futures are
+  boxed only for the `<= 2` active viewer seats to keep static `.bss` task pools
+  compact and leave ample Core 0 `.stack` headroom in both SoftAP and
+  `home-wifi` builds.
+- The rest of internal SRAM serves `esp-radio` Wi-Fi buffers, Core 0's `.stack`,
+  and Core 1's `8 KiB` `AppCpu` stack. `SystemHealth::snapshot()` tracks
+  internal/PSRAM free bytes, the lowest internal SRAM watermark, and both cores'
+  painted stack high-water marks; `server.rs` samples `heap::free_internal()` at
+  most once every 250 ms per viewer.
+- All 4 MiB of coherent `Evenodd` PSRAM are available for the three camera frame
+  buffers (~1.9 MB), the 2 KiB HTTP request scratch buffers, and the four
+  overflow sockets' buffers (`32 KiB` TX + `2 KiB` RX each).
 
 ## Measurements
 
@@ -406,7 +414,7 @@ supply, place and distance are unknown.
 
 ### Recovery on a PC
 
-The firmware's `server.rs` on smoltcp, Linux as the phone, 35 KB frames at
+The server on smoltcp, Linux as the phone, 35 KB frames at
 27.7 fps, 3 ms delay each way. The link drops everything for a while. Longest
 time without a frame, median / maximum of 7, before and after the two changes
 in [Lost packets](#lost-packets):

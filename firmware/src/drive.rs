@@ -13,11 +13,17 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::peripherals::{GPIO12, GPIO13, GPIO14, GPIO15, MCPWM0};
 use rover_drive::Drive;
 use rover_link::DRIVE_DEADMAN_MS;
+use ull_esp_platform::watchdog::Pulse;
 
 use crate::StartError;
 use crate::motors::Motors;
 
+/// Watchdog heartbeat beaten by the motor task on Core 1.
+pub static PULSE: Pulse = Pulse::new("drive");
+
 const DEADMAN: Duration = Duration::from_millis(DRIVE_DEADMAN_MS as u64);
+const PULSE_STEP: Duration = Duration::from_secs(4);
+const PULSE_BUDGET: Duration = Duration::from_secs(12);
 
 #[derive(Copy, Clone)]
 enum Stop {
@@ -39,7 +45,7 @@ static STATE: CriticalSectionMutex<Cell<State>> = CriticalSectionMutex::new(Cell
 }));
 static CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
-/// Configures MCPWM0 with all motor pins low and spawns the motor task.
+/// Configures `MCPWM0` with all motor pins low, arms [`PULSE`], and spawns the motor task.
 pub fn start(
     spawner: Spawner,
     mcpwm: MCPWM0<'static>,
@@ -57,6 +63,7 @@ pub fn start(
     )
     .map_err(|_| StartError::Motors)?;
     motors.set(Drive::STOP);
+    PULSE.beat_within(PULSE_BUDGET);
     spawner.spawn(task(motors).map_err(|_| StartError::Task("drive"))?);
     Ok(())
 }
@@ -112,11 +119,28 @@ pub fn release(viewer: usize) {
     }
 }
 
+/// Immediately stops the motors regardless of which viewer holds control.
+pub fn stop_all() {
+    let wake = STATE.lock(|cell| {
+        let mut state = cell.get();
+        if let Some((owner, _, _)) = state.active.take() {
+            state.stopped = Some((owner, Stop::Disconnected));
+            cell.set(state);
+            return true;
+        }
+        false
+    });
+    if wake {
+        CHANGED.signal(());
+    }
+}
+
 #[embassy_executor::task]
 async fn task(mut motors: Motors) {
     let mut applied = Drive::STOP;
     let mut driver = None;
     loop {
+        PULSE.beat_within(PULSE_BUDGET);
         let now = Instant::now();
         let mut timed_out = None;
         let (target, stop_note, wake) = STATE.lock(|cell| {
@@ -175,11 +199,8 @@ async fn task(mut motors: Motors) {
             }
         }
 
-        match wake {
-            Some(until) => {
-                let _ = select(CHANGED.wait(), Timer::at(until)).await;
-            }
-            None => CHANGED.wait().await,
-        }
+        let heartbeat = Instant::now() + PULSE_STEP;
+        let deadline = wake.map_or(heartbeat, |until| until.min(heartbeat));
+        let _ = select(CHANGED.wait(), Timer::at(deadline)).await;
     }
 }
