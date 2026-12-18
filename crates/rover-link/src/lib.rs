@@ -3,26 +3,22 @@
 //! firmware and the PC mock share it. The other end of the protocol is
 //! `page.html`; change the two together.
 //!
-//! A server serves [`PAGE`], answers the upgrade from [`http::parse`], then
-//! feeds received bytes to a [`ws::Receiver`] and asks a [`SendWindow`]
-//! whether the newest frame may go out.
+//! Generic HTTP/1.1 negotiation, RFC 6455 WebSocket framing, send-window flow
+//! control, AIMD quality adaptation, gap diagnostics, and TCP tail-loss probing
+//! come from [`ull_esp_core`]. This crate defines the rover's HTML UI
+//! ([`PAGE`] / [`PAGE_GZIP`]), binary wire messages ([`message`]), and thin
+//! rover-specific [`http`] and [`ws`] wrappers.
 
-mod adaptive;
-mod gap;
 pub mod http;
 pub mod message;
-mod recovery;
-mod window;
 pub mod ws;
 
-pub use adaptive::AdaptiveQuality;
-pub use gap::{Gap, GapWatch, Moment};
 pub use message::{
-    ClientMessage, DRIVE_MAX, FrameInfo, FrameSize, Quality, ServerMessage, Setting, Settings,
-    Status,
+    ClientMessage, DRIVE_MAX, DecodeError, FrameInfo, FrameSize, STREAM_ABORTED, STREAM_VALID,
+    ServerMessage, Setting, Settings, Status,
 };
-pub use recovery::Recovery;
-pub use window::SendWindow;
+pub use ull_esp_core::net::Recovery;
+pub use ull_esp_core::stream::{AdaptiveQuality, Gap, GapWatch, Moment, Quality, SendWindow};
 
 /// The viewer: one HTML file that loads nothing else.
 pub const PAGE: &str = include_str!("page.html");

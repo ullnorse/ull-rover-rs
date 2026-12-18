@@ -627,15 +627,37 @@ setInterval(() => {
 }, 250);
 setInterval(readouts, 500);
 
+function reconnect() {
+  if (document.hidden || connected) return;
+  retryMs = retryAt = 0;
+  if (socket) {
+    if (socket.readyState === WebSocket.OPEN) return;
+    const old = socket;
+    socket = null;
+    old.onopen = old.onmessage = old.onclose = null;
+    old.close();
+  }
+  connect();
+  show();
+}
+
 // A hidden page takes no video. iOS would cut the socket anyway.
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     if (socket) lose();
   } else {
-    retryMs = retryAt = 0;
-    if (!socket) connect();
+    reconnect();
   }
 });
+
+// Network restore or BFCache wakeup: abort any in-flight cellular-bound
+// CONNECTING socket (keeping lostAt intact) and try the rover immediately.
+addEventListener('online', reconnect);
+addEventListener('pageshow', e => {
+  if (e.persisted && socket && (connected || socket.readyState === WebSocket.OPEN)) lose();
+  if (e.persisted || !socket) reconnect();
+});
+navigator.connection?.addEventListener('change', reconnect);
 
 // ---- Controls
 

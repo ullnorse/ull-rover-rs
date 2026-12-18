@@ -67,29 +67,7 @@ impl FrameSize {
     }
 }
 
-/// JPEG quantization scale of the sensor: lower is finer and larger.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct Quality(u8);
-
-impl Quality {
-    pub const MIN: u8 = 4;
-    pub const MAX: u8 = 40;
-
-    /// `None` outside `MIN..=MAX`.
-    #[must_use]
-    pub const fn new(scale: u8) -> Option<Self> {
-        if scale >= Self::MIN && scale <= Self::MAX {
-            Some(Self(scale))
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
-}
+pub use ull_esp_core::stream::Quality;
 
 /// Everything the page can change.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -106,7 +84,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             size: FrameSize::Svga,
-            quality: Quality(12),
+            quality: Quality::DEFAULT,
             mirror: false,
             flip: false,
             flash: false,
@@ -140,7 +118,7 @@ impl Setting {
     const fn to_wire(self) -> [u8; 2] {
         match self {
             Self::Size(size) => [0, size as u8],
-            Self::Quality(quality) => [1, quality.0],
+            Self::Quality(quality) => [1, quality.get()],
             Self::Mirror(on) => [2, on as u8],
             Self::Flip(on) => [3, on as u8],
             Self::Flash(on) => [4, on as u8],
@@ -237,7 +215,7 @@ impl Status {
             fps[0],
             fps[1],
             set.size as u8,
-            set.quality.0,
+            set.quality.get(),
             toggles,
             0,
         ]
@@ -392,7 +370,7 @@ mod tests {
         rssi: Some(-57),
         settings: Settings {
             size: FrameSize::Uxga,
-            quality: Quality(40),
+            quality: Quality::new(40).unwrap(),
             mirror: true,
             flip: false,
             flash: true,
@@ -459,7 +437,7 @@ mod tests {
             ClientMessage::Ack { seq: u32::MAX },
             ClientMessage::Ping { token: 7 },
             ClientMessage::Set(Setting::Size(FrameSize::Xga)),
-            ClientMessage::Set(Setting::Quality(Quality(4))),
+            ClientMessage::Set(Setting::Quality(Quality::new(4).unwrap())),
             ClientMessage::Set(Setting::Mirror(true)),
             ClientMessage::Set(Setting::Flip(false)),
             ClientMessage::Set(Setting::Flash(true)),

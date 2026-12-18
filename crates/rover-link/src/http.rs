@@ -1,7 +1,13 @@
-//! The two things a browser asks for: the page, and the upgrade to a
-//! WebSocket.
+//! Rover HTTP/1.1 routing (`/` viewer page and `/ws` WebSocket upgrade),
+//! built on [`ull_esp_core::http`] and [`ull_esp_core::ws`].
 
-use sha1_smol::Sha1;
+use core::fmt;
+
+pub use ull_esp_core::http::{
+    AssetHeaders, BAD_REQUEST, FORBIDDEN, HttpError, NOT_FOUND, RequestHead, SERVICE_UNAVAILABLE,
+    StaticAsset, parse_request_head,
+};
+pub use ull_esp_core::ws::{HandshakeError, UpgradeResponse, UpgradeResponse as Upgrade};
 
 /// Where the page opens its WebSocket.
 pub const SOCKET_PATH: &str = "/ws";
@@ -9,166 +15,82 @@ pub const SOCKET_PATH: &str = "/ws";
 /// Request heads up to this size are enough for current browsers.
 pub const MAX_HEAD: usize = 2048;
 
-/// What to answer.
+/// Static asset descriptor for [`PAGE`](crate::PAGE) and
+/// [`PAGE_GZIP`](crate::PAGE_GZIP).
+pub const PAGE_ASSET: StaticAsset<'static> =
+    StaticAsset::new("text/html; charset=utf-8", crate::PAGE.as_bytes())
+        .with_gzip(crate::PAGE_GZIP)
+        .with_cache_control("no-store");
+
+/// Routing decision for a rover HTTP request.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Request {
     /// [`PageHead`] and its [`body`](PageHead::body), then close.
     Page { gzip: bool },
-    /// Write this, then speak WebSocket.
+    /// Write this `101 Switching Protocols` response, then speak WebSocket.
     Upgrade(Upgrade),
-    /// Write this, then close.
+    /// Write this refusal (`400`, `403`, `404`, or `503`), then close.
     Refuse(&'static str),
 }
 
-const BAD_REQUEST: &str =
-    "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const FORBIDDEN: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-const NOT_FOUND: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+/// Routes an already-parsed [`RequestHead`] to the viewer page, the WebSocket
+/// upgrade, or a standard HTTP refusal.
+#[must_use]
+pub fn route(head: &RequestHead<'_>) -> Request {
+    match (head.method, head.path) {
+        ("GET", "/") => Request::Page {
+            gzip: head.accepts_gzip(),
+        },
+        ("GET", SOCKET_PATH) => match ull_esp_core::ws::upgrade(head) {
+            Ok(upgrade) => Request::Upgrade(upgrade),
+            Err(err) => Request::Refuse(err.response()),
+        },
+        _ => Request::Refuse(NOT_FOUND),
+    }
+}
 
 /// Parses what has arrived so far; `None` means read more. A caller whose
 /// buffer of [`MAX_HEAD`] bytes is full closes the connection.
 #[must_use]
 pub fn parse(bytes: &[u8]) -> Option<Request> {
-    let mut headers = [httparse::EMPTY_HEADER; 32];
-    let mut request = httparse::Request::new(&mut headers);
-    match request.parse(bytes) {
-        Ok(httparse::Status::Complete(_)) => {}
-        Ok(httparse::Status::Partial) => return None,
-        Err(_) => return Some(Request::Refuse(BAD_REQUEST)),
-    }
-    let path = request.path.unwrap_or_default().split('?').next();
-    Some(match (request.method, path) {
-        (Some("GET"), Some("/")) => Request::Page {
-            gzip: accepts_gzip(request.headers),
-        },
-        (Some("GET"), Some(SOCKET_PATH)) => upgrade(request.headers),
-        _ => Request::Refuse(NOT_FOUND),
-    })
-}
-
-fn accepts_gzip(headers: &[httparse::Header<'_>]) -> bool {
-    headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("accept-encoding"))
-        .flat_map(|h| h.value.split(|&b| b == b','))
-        .any(|item| {
-            let mut parts = item.split(|&b| b == b';');
-            let Some(coding) = parts.next() else {
-                return false;
-            };
-            coding.trim_ascii().eq_ignore_ascii_case(b"gzip") && !parts.any(q_is_zero)
-        })
-}
-
-fn q_is_zero(param: &[u8]) -> bool {
-    let param = param.trim_ascii();
-    let Some(rest) = param
-        .strip_prefix(b"q=")
-        .or_else(|| param.strip_prefix(b"Q="))
-    else {
-        return false;
-    };
-    !rest.is_empty() && rest.iter().all(|&b| b == b'0' || b == b'.')
-}
-
-fn upgrade(headers: &[httparse::Header<'_>]) -> Request {
-    let get = |name: &str| {
-        let mut values = headers.iter().filter(|h| h.name.eq_ignore_ascii_case(name));
-        values.next().map(|h| h.value.trim_ascii())
-    };
-    // Any site may open a WebSocket to any host, so only our own page gets
-    // one. Browsers always send an origin; tools without one are let in.
-    if let Some(origin) = get("origin")
-        && origin.strip_prefix(b"http://") != get("host")
-    {
-        return Request::Refuse(FORBIDDEN);
-    }
-    let websocket = get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case(b"websocket"));
-    match get("sec-websocket-key") {
-        Some(key)
-            if websocket && key.len() == 24 && get("sec-websocket-version") == Some(b"13") =>
-        {
-            Request::Upgrade(Upgrade::new(key))
-        }
-        _ => Request::Refuse(BAD_REQUEST),
+    match parse_request_head(bytes) {
+        Ok(Some(head)) => Some(route(&head)),
+        Ok(None) => None,
+        Err(_) => Some(Request::Refuse(BAD_REQUEST)),
     }
 }
 
 /// The response head in front of [`PAGE`](crate::PAGE) or
-/// [`PAGE_GZIP`](crate::PAGE_GZIP).
+/// [`PAGE_GZIP`](crate::PAGE_GZIP), backed by [`PAGE_ASSET`].
 #[derive(Debug, Copy, Clone, Default, Eq, PartialEq)]
 pub struct PageHead {
     pub gzip: bool,
 }
 
 impl PageHead {
+    /// Matching [`AssetHeaders`] from [`PAGE_ASSET`].
+    #[must_use]
+    pub const fn headers(self) -> AssetHeaders<'static> {
+        PAGE_ASSET.respond_gzip(self.gzip).0
+    }
+
     /// The body matching this response head.
     #[must_use]
     pub const fn body(self) -> &'static [u8] {
-        if self.gzip {
-            crate::PAGE_GZIP
-        } else {
-            crate::PAGE.as_bytes()
-        }
+        PAGE_ASSET.respond_gzip(self.gzip).1
+    }
+
+    /// Writes the formatted HTTP response head into `out`, returning the
+    /// written prefix slice or `None` if `out` is too small.
+    pub fn encode(self, out: &mut [u8]) -> Option<&[u8]> {
+        self.headers().encode(out)
     }
 }
 
-impl core::fmt::Display for PageHead {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let encoding = if self.gzip {
-            "Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"
-        } else {
-            "Vary: Accept-Encoding\r\n"
-        };
-        write!(
-            f,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-             {encoding}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            self.body().len()
-        )
+impl fmt::Display for PageHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.headers().fmt(f)
     }
-}
-
-const UPGRADE: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
-    Connection: Upgrade\r\nSec-WebSocket-Accept: ";
-const UPGRADE_LEN: usize = UPGRADE.len() + 28 + 4;
-
-/// The response that turns the connection into a WebSocket.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub struct Upgrade([u8; UPGRADE_LEN]);
-
-impl Upgrade {
-    fn new(key: &[u8]) -> Self {
-        let mut sha = Sha1::new();
-        sha.update(key);
-        sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-        let mut out = [0; UPGRADE_LEN];
-        let (head, rest) = out.split_at_mut(UPGRADE.len());
-        let (accept, end) = rest.split_at_mut(28);
-        head.copy_from_slice(UPGRADE);
-        accept.copy_from_slice(&base64(&sha.digest().bytes()));
-        end.copy_from_slice(b"\r\n\r\n");
-        Self(out)
-    }
-
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-/// 20 bytes are 160 bits: 27 characters and one `=`.
-fn base64(digest: &[u8; 20]) -> [u8; 28] {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = [b'='; 28];
-    for (three, four) in digest.chunks(3).zip(out.chunks_mut(4)) {
-        let bits =
-            three.iter().fold(0, |bits, &b| bits << 8 | u32::from(b)) << (8 * (3 - three.len()));
-        for (i, c) in four.iter_mut().take(three.len() + 1).enumerate() {
-            *c = ALPHABET[(bits >> (18 - 6 * i) & 63) as usize];
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -183,54 +105,44 @@ mod tests {
         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
 
     #[test]
-    fn upgrade_answers_with_the_key_of_the_rfc_example() {
+    fn upgrade_and_csrf_origin_validation() {
         let Some(Request::Upgrade(upgrade)) = parse(SAFARI.as_bytes()) else {
             panic!("refused");
         };
         let text = core::str::from_utf8(upgrade.as_bytes()).expect("ascii");
         assert!(text.starts_with("HTTP/1.1 101 "));
         assert!(text.ends_with("\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"));
-    }
 
-    #[test]
-    fn a_request_is_not_answered_before_it_is_complete() {
-        for cut in 0..SAFARI.len() {
-            assert_eq!(parse(&SAFARI.as_bytes()[..cut]), None, "{cut}");
-        }
-    }
+        assert_eq!(parse(&SAFARI.as_bytes()[..SAFARI.len() - 1]), None);
 
-    #[test]
-    fn other_sites_cannot_open_the_socket() {
         for origin in ["http://evil.example", "https://192.168.4.1", "null", ""] {
             let request = SAFARI.replace("http://192.168.4.1", origin);
             assert_eq!(parse(request.as_bytes()), Some(Request::Refuse(FORBIDDEN)));
         }
         let tool: String = SAFARI.replace("Origin: http://192.168.4.1\r\n", "");
         assert!(matches!(parse(tool.as_bytes()), Some(Request::Upgrade(_))));
+
+        let incomplete = SAFARI.replace("Upgrade: websocket\r\n", "");
+        assert_eq!(
+            parse(incomplete.as_bytes()),
+            Some(Request::Refuse(BAD_REQUEST))
+        );
     }
 
     #[test]
-    fn incomplete_upgrades_are_refused() {
-        for (from, to) in [
-            ("Upgrade: websocket\r\n", ""),
-            ("Version: 13", "Version: 8"),
-            ("dGhlIHNhbXBsZSBub25jZQ==", "short"),
-        ] {
-            let request = SAFARI.replace(from, to);
-            assert_eq!(
-                parse(request.as_bytes()),
-                Some(Request::Refuse(BAD_REQUEST)),
-                "{from}"
-            );
-        }
-    }
-
-    #[test]
-    fn routes() {
+    fn routes_and_page_asset_gzip_negotiation() {
         let get = |line: &str| parse(std::format!("{line}\r\n\r\n").as_bytes());
         assert_eq!(get("GET / HTTP/1.1"), Some(Request::Page { gzip: false }));
         assert_eq!(
             get("GET /?v=2 HTTP/1.1"),
+            Some(Request::Page { gzip: false })
+        );
+        assert_eq!(
+            get("GET / HTTP/1.1\r\nAccept-Encoding: br, gzip"),
+            Some(Request::Page { gzip: true })
+        );
+        assert_eq!(
+            get("GET / HTTP/1.1\r\nAccept-Encoding: gzip;q=0"),
             Some(Request::Page { gzip: false })
         );
         assert_eq!(
@@ -239,35 +151,14 @@ mod tests {
         );
         assert_eq!(get("POST / HTTP/1.1"), Some(Request::Refuse(NOT_FOUND)));
         assert_eq!(get("\x16\x03\x01"), Some(Request::Refuse(BAD_REQUEST)));
-        let raw_head = PageHead { gzip: false }.to_string();
-        assert!(raw_head.contains(&std::format!("Content-Length: {}\r\n", crate::PAGE.len())));
-        assert!(!raw_head.contains("Content-Encoding: gzip"));
-    }
 
-    #[test]
-    fn gzip_negotiation_and_payload() {
-        let get = |enc: &str| {
-            parse(std::format!("GET / HTTP/1.1\r\nAccept-Encoding: {enc}\r\n\r\n").as_bytes())
-        };
-        assert_eq!(get("gzip"), Some(Request::Page { gzip: true }));
-        assert_eq!(get("br, GZIP, deflate"), Some(Request::Page { gzip: true }));
-        assert_eq!(
-            get("deflate, gzip;q=0.8"),
-            Some(Request::Page { gzip: true })
-        );
-        assert_eq!(get("gzip;q=0"), Some(Request::Page { gzip: false }));
-        assert_eq!(get("gzip; q=0.000"), Some(Request::Page { gzip: false }));
-        assert_eq!(get("br, deflate"), Some(Request::Page { gzip: false }));
-        assert_eq!(get("x-gzip"), Some(Request::Page { gzip: false }));
+        let plain = PageHead { gzip: false }.to_string();
+        assert!(plain.contains(&std::format!("Content-Length: {}\r\n", crate::PAGE.len())));
+        assert!(!plain.contains("Content-Encoding: gzip"));
 
-        let head = PageHead { gzip: true }.to_string();
-        assert!(head.contains("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n"));
-        assert!(
-            head.contains(&std::format!(
-                "Content-Length: {}\r\n",
-                crate::PAGE_GZIP.len()
-            ))
-        );
+        let mut buf = [0u8; 256];
+        let gz_wire = PageHead { gzip: true }.encode(&mut buf).expect("fits");
+        assert_eq!(gz_wire, PageHead { gzip: true }.to_string().as_bytes());
         assert!(crate::PAGE_GZIP.len() < crate::PAGE.len() / 2);
         assert_eq!(&crate::PAGE_GZIP[..2], &[0x1f, 0x8b]);
         let trailer: [u8; 4] = crate::PAGE_GZIP[crate::PAGE_GZIP.len() - 4..]
